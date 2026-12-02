@@ -95,8 +95,11 @@ sequenceDiagram
     participant Native as Native backend
     participant Gateway as Gateway
     Native->>Gateway: Verified TLS connection A
-    Native->>Gateway: POST /remote/logincheck
-    Gateway->>Native: SVPNCOOKIE
+    Native->>Gateway: POST /remote/logincheck with password form
+    Gateway->>Native: Login reply or continuation fields
+    Native->>Gateway: POST /remote/logincheck with reqid, token fields, magic, and ftmpush=1 or code/code2
+    Gateway->>Native: Pending, accepted, rejected, or expired reply
+    Gateway->>Native: SVPNCOOKIE after successful authentication
     Native->>Gateway: GET /remote/index
     Native->>Gateway: GET /remote/fortisslvpn
     Native->>Gateway: Close A, establish verified TLS B
@@ -106,12 +109,26 @@ sequenceDiagram
     Native->>Gateway: Best-effort GET /remote/logout on fresh verified TLS
 ```
 
-Native supports password-only gateways, with optional realm, not MFA or SAML.
-The login form supplies `username`, `credential`, `realm`, and `ajax=1` over
-HTTP/1.1 inside verified TLS. An accepted login must return a bounded, nonempty
-`SVPNCOOKIE`; no cookie is written to configuration or logs. Unexpected MFA
-returns an actionable failure to select openfortivpn, never an automatic
-credential resend through another backend. Redirects are not followed.
+Native supports password login and FortiToken continuation over verified TLS,
+with optional realm. The initial form supplies `username`, `credential`, `realm`,
+and `ajax=1`. A continuation posts `username`, `realm`, `reqid`, and any `polid`,
+`grp`, `portal`, and `peer` fields, plus `ftmpush=1` for one push or `code`,
+empty `code2`, and `magic` for a typed code. Redirects are not followed and
+credentials are never replayed through another backend.
+
+Replies are classified by bounded status and parsed form shape: success requires
+a usable `SVPNCOOKIE`; explicit rejection maps to authentication, code, push, or
+expiry errors; valid challenge fields permit only the matching continuation;
+malformed or unsupported shapes fail closed. Push is sent at most once per
+explicit connect and is not automatically retried. At most two code submissions
+are made per attempt. Continuation reuses the authenticated socket, or opens a
+fresh verified TLS connection to the recorded peer before its first write. A
+failed write is never replayed. No login cookie or reply body is logged.
+
+Fixed user-visible failures include `authentication rejected`, `second-factor
+code rejected`, `push not approved; reconnect in prompt mode to enter a code`,
+`second-factor session expired; reconnect`, `invalid gateway reply`, and `gateway
+refused sign-in`. Gateway response text is not included.
 
 TLS requires at least 1.2. Every connection accepts either valid system PKI and
 hostname or the explicitly trusted leaf DER SHA-256 digest. The login connection
@@ -153,5 +170,5 @@ forwarded. See [routing policy](profiles.md#routes-and-dns-behavior).
 Stopping cancels forwarding, attempts bounded PPP termination and remote logout,
 and performs owned-resource cleanup before reporting clean disconnection.
 Remote logout is best effort: local cleanup success is not proof that the
-remote gateway invalidated its session. Native MFA, SAML, client certificates,
-DTLS, IPv6, and compression remain unsupported.
+remote gateway invalidated its session. SAML, client certificates, HTML/RADIUS
+form challenges, DTLS, IPv6, and compression remain unsupported.

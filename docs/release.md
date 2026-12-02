@@ -43,7 +43,8 @@ fails. Channel updates are serialized independently to avoid concurrent pushes.
 The app bundles the CLI, helper, and pinentry under `Contents/Resources/libexec`,
 plus `LICENSE` and `THIRD_PARTY_NOTICES.txt`. It does not bundle openfortivpn,
 pppd, or their optional dependencies. The Debian package depends on `iproute2`
-and recommends `openfortivpn` and `ppp`; native tunnels need neither recommendation.
+and suggests `openfortivpn` and `ppp` for users of the optional legacy backend.
+Native MFA needs neither package.
 The Linux split-DNS service and desktop prompt/notification tools are separate
 host prerequisites, not mandatory package dependencies.
 
@@ -303,7 +304,8 @@ scripts/verify-macos-package.sh dist/Fortix-local.app dist/fortix-local.dmg
 Packaging uses bounded Go compilation and Swift `--jobs 2`. Bundle verification
 checks executable layout and signatures, and inspects a read-only image without
 installing the helper. Before distributing a release, verify real password and
-MFA gateways separately, full/custom/gateway routing, split DNS, clean shutdown,
+MFA gateways separately, including native push and typed codes for each advertised
+factor type. Verify full/custom/gateway routing, split DNS, clean shutdown,
 recovery, group enrollment, and installation on clean supported hosts. Do not
 infer those outcomes from fixture-only checks.
 
@@ -359,8 +361,9 @@ archives, Debian packages, or Swift bundles.
 - The macOS app and DMG are arm64 only; Intel macOS has CLI archives.
 - No Developer ID signing, notarization, or automatic updates. Windows x64
   binaries are unsigned; Windows arm64 is compile-checked only.
-- No openfortivpn bundled with the app. MFA requires explicitly installed optional
-  support and a compatible gateway; native never handles second factors.
+- No openfortivpn bundled with the app. Native handles standard password and
+  FortiToken push/code exchanges; optional legacy support remains on macOS/Linux.
+  HTML/RADIUS form challenges and SAML remain unsupported.
 - No native SAML/SSO, client-certificate authentication, DTLS, PAP/CHAP,
   compression, or IPv6 tunnel routing. There is no Linux profile-editor window;
   the Linux tray and CLI remain available.

@@ -35,7 +35,7 @@ paths have no schema fields and are rejected.
 | `schema_version` | Integer, exactly `1` | Required |
 | `id` | Lowercase ASCII letter/digit first, then letters/digits/hyphens, 1..63 characters | Required |
 | `name` | Valid UTF-8, 1..64 characters, no control characters | Required |
-| `backend` | `native` or `openfortivpn`; explicit native requires `mfa.mode: none` | `native` for MFA `none`, otherwise `openfortivpn` |
+| `backend` | `native` or `openfortivpn` | `native` for every MFA mode |
 | `gateway.host` | DNS hostname or unscoped IP literal; no URL scheme, path, or port suffix | Required |
 | `gateway.port` | Integer, 1..65535 | `443` when omitted or zero |
 | `realm` | At most 64 ASCII letters, digits, dots, underscores, or hyphens | Empty |
@@ -68,35 +68,30 @@ invalid, not an instruction to use the default.
 flowchart TD
     Profile[Schema version 1 profile] --> Explicit{Backend supplied?}
     Explicit -->|yes| Keep[Keep explicit choice]
-    Keep --> Check[Reject native with MFA other than none]
-    Explicit -->|no| MFA{MFA mode}
-    MFA -->|none or omitted| Native[Native]
-    MFA -->|push, prompt, totp, static| External[openfortivpn]
+    Keep --> Selected[Use explicit backend]
+    Explicit -->|no| Native[Native]
 ```
 
-Omitted `backend` resolves from MFA after defaults are applied. Explicit backend
-values in stored profiles are preserved, including an existing password-only
-`openfortivpn` choice. Schema version stays `1`; changing the default does not
-migrate explicit values. Edit an inactive profile or use the app's backend
-selector to change it. **Automatic** in the editor represents an omitted backend.
-Imports omit the backend to leave this decision to the final MFA configuration.
+Omitted `backend` resolves to `native` for every MFA mode. Explicit backend
+values in stored profiles are preserved, including legacy `openfortivpn` choices.
+Schema version stays `1`; changing the default does not migrate explicit values.
+Edit an inactive profile or use **Switch to native** in the macOS or Windows app.
+The editor's **Automatic** option represents an omitted backend. Imports omit the
+backend and therefore select native. There is no silent fallback between backends.
 
-Native supports only password authentication with `mfa.mode: none`, without
-openfortivpn or pppd. An unexpected second-factor challenge fails with an
-actionable instruction to use openfortivpn; it never prompts for native 2FA or
-silently resends credentials through a different backend. A missing optional
-executable also fails without fallback.
+Native supports password login and FortiToken Mobile push or typed codes without
+openfortivpn or pppd. `none` never initiates push but answers a code challenge if
+the gateway presents one. `push` sends one push and falls back to a code only if
+the gateway offers a code challenge. `prompt`, `totp`, and `static` prompt for
+codes. Each explicit connect sends at most one push, and native push never
+auto-reconnects. At most two codes are submitted per attempt; codes are never
+saved. TOTP generation and seed storage are not implemented, and FortiToken
+Mobile seeds are not exportable. Hardware, email, and SMS codes work when the
+gateway uses the standard login exchange. HTML/RADIUS forms and SAML are not
+supported.
 
-For openfortivpn, `none` is appropriate for password-only accounts, though an
-unexpected code challenge still gets a hidden prompt. `push` allows its
-FortiToken push path; other modes pass `--no-ftm-push`. The UI does not claim
-that a push was delivered. macOS requires an explicitly installed root-owned
-openfortivpn copy for these modes; Linux uses trusted system binaries.
-
-`prompt`, `totp`, and `static` currently all use hidden code input when a code
-challenge arrives. TOTP generation and dedicated second-secret/seed keyring
-management are not wired into the clients, even though their schema parameters
-are validated. Do not put these secrets in JSON. Saving a password is governed
+The optional `openfortivpn` backend remains available on macOS and Linux. A
+missing optional executable fails without fallback. Password saving is governed
 by user preferences or CLI `--save`, not by a profile field.
 
 ### Routes and DNS behavior

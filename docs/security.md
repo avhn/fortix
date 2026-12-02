@@ -53,10 +53,10 @@ readable by non-members. Files are accessed
 through trusted directories with symlink, ownership, mode, and file-type checks.
 
 Backend selection is limited to `native` or `openfortivpn`; it cannot select an
-arbitrary executable. Native is password-only and rejects second-factor modes
-before dialing. Unexpected native MFA fails without silent backend fallback.
-Its HTTP headers/bodies, XML, TLS frames, and PPP negotiation are bounded;
-redirects and server error bodies are not replayed or exposed as diagnostics.
+arbitrary executable. Native supports password and standard FortiToken push/code
+continuations without silent backend fallback. Its HTTP headers/bodies, XML, TLS
+frames, and PPP negotiation are bounded; redirects and server error bodies are
+not replayed or exposed as diagnostics.
 The native protocol is described in [protocol](protocol.md).
 
 For the optional backend, the helper constructs the openfortivpn argument list itself and executes it
@@ -122,9 +122,13 @@ sequenceDiagram
 4. The client reads the OS keyring for passwords, otherwise asks for hidden
    input. Codes use hidden input and are not saved.
 5. The secret crosses the local control socket. Native receives it in memory and
-   sends it only over verified TLS. Openfortivpn receives it through the
-   attempt-bound relay and Assuan pinentry exchange. A password prompt may occur
-   before gateway verification; this does not mean credentials have been sent.
+   sends it only over verified TLS. Owned request buffers are cleared after the
+   write, but Go, TLS, and IPC may retain copies. Openfortivpn receives secrets
+   through the attempt-bound relay and Assuan pinentry exchange. A password
+   prompt may occur before gateway verification; this does not mean credentials
+   have been sent.
+6. A native push requires the helper's one-use permit for that explicit attempt.
+   Push attempts never auto-reconnect; the user must explicitly connect again.
 
 Secrets are not placed in files, argv, child environment variables, or log
 messages. The keyring service is `fortix`; accounts bind the profile ID to a SHA-256 hash
@@ -257,6 +261,11 @@ redacted lines through the helper and opens a `0600` copy in a private user
 temporary directory. These snapshots remain until the tray exits normally;
 an abrupt termination may leave copies, so treat them as sensitive diagnostics.
 
+Native authentication failures use fixed diagnostics, never gateway-supplied
+error text. The reply-shape log records only HTTP status class, close flag,
+cookie count, normalized `ret`, tokeninfo class, and sorted recognized field
+names; it never includes field values or `chal_msg`. Cross-user answers are
+refused: only the initiating UID or root can answer, cancel, or trust an attempt.
 Per-profile logs are bounded and redacted, but gateway metadata, usernames,
 addresses, and non-secret diagnostics can still be sensitive. Review logs
 before sharing them. Never submit passwords, real gateway details, tokens,
