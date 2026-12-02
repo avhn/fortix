@@ -3,7 +3,7 @@ package backend
 import "net/netip"
 
 // AuthenticationFailedCode identifies rejected credentials in helper state events.
-// Unsupported second factors are not credential rejection and must not use this code.
+// For native login, only rejection of the account password may use this code.
 const AuthenticationFailedCode = "AUTHENTICATION_FAILED"
 
 // Event is a sealed, typed observation shared by native and external VPN backends.
@@ -110,7 +110,7 @@ type RouteRejected struct {
 type OutputFailed struct{ eventTag }
 
 // CredentialRequested asks the supervisor to obtain a generation-bound response.
-// Native second-factor requests are unsupported and must not silently change backends.
+// Native requests bind a single-use slot and pause nonterminal observations until answered.
 type CredentialRequested struct {
 	eventTag
 	Request Request

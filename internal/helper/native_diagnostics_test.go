@@ -13,6 +13,7 @@ import (
 	"github.com/avhn/fortix/internal/backend"
 	"github.com/avhn/fortix/internal/native"
 	"github.com/avhn/fortix/internal/network"
+	"github.com/avhn/fortix/internal/protocol"
 )
 
 // TestNativeDiagnosticRedaction verifies native terminal messages use the same
@@ -49,7 +50,7 @@ func TestNativeOutcomeDetails(t *testing.T) {
 		detail  string
 	}{
 		{"authentication", native.ErrAuthentication, backend.AuthFailure, "authentication rejected"},
-		{"MFA", &native.UnsupportedMFA{}, backend.AuthFailure, "native backend does not support second factors; select openfortivpn"},
+		{"MFA", &native.UnsupportedMFA{}, backend.AuthFailure, "gateway challenge not supported by native login"},
 		{"HTTP", &native.HTTPError{Status: 403}, backend.ProcessFailure, "gateway HTTP status 403"},
 		{"conflict", &network.ConflictError{Detail: "fixture collision"}, backend.ConflictFailure, "network conflict; see profile log"},
 		{"transport", errors.New("EOF"), "", "native backend failed; see profile log"},
@@ -61,5 +62,37 @@ func TestNativeOutcomeDetails(t *testing.T) {
 				t.Fatalf("outcome %+v, want %q %q", got, tc.failure, tc.detail)
 			}
 		})
+	}
+}
+
+// TestNativeAuthSentinelsAbsent checks both publication boundaries without a secret mask list.
+func TestNativeAuthSentinelsAbsent(t *testing.T) {
+	dir := t.TempDir()
+	log, err := openLog(dir, "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = log.Close() }()
+	peer := &connection{open: true, subscribed: true, logs: true, events: make(chan protocol.Event, 1)}
+	a := supervisor{id: "work", server: &Server{clients: map[*connection]bool{peer: true}}}
+	const sentinel = "PRIVATE-fake-factor"
+	messages := nativeFixedMessages(t, sentinel)
+	for _, message := range messages {
+		a.nativeDiagnostic(log, 1, message)
+		if (<-peer.events).Line != "native: "+message {
+			t.Fatal("fixed diagnostic changed on live output")
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "work.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), sentinel) {
+		t.Fatal("raw error reached disk")
+	}
+	for _, message := range messages {
+		if !strings.Contains(string(data), "native: "+message+"\n") {
+			t.Fatal("fixed diagnostic changed on disk")
+		}
 	}
 }

@@ -1,6 +1,7 @@
 package helper
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -105,6 +106,7 @@ type supervisor struct {
 	pending       *pendingPIN
 	origin        *connection
 	ownerUID      uint32
+	queuedOrigin  *connection
 	log           *rotatingLog
 	networkCancel context.CancelFunc
 	networkDone   <-chan struct{}
@@ -161,14 +163,14 @@ func (a *supervisor) call(input controlInput) controlReply {
 	input.reply = make(chan controlReply, 1)
 	select {
 	case a.controls <- input:
-	case <-a.done:
+	case <-a.stopped:
 		clear(input.secret)
 		return controlReply{code: protocol.Busy}
 	}
 	select {
 	case reply := <-input.reply:
 		return reply
-	case <-a.done:
+	case <-a.stopped:
 		return controlReply{code: protocol.Busy}
 	}
 }
@@ -252,6 +254,10 @@ func (a *supervisor) control(input controlInput) bool {
 			input.reply <- controlReply{code: protocol.Busy}
 			return false
 		}
+		if queued && a.state.PendingUp {
+			input.reply <- controlReply{status: a.snapshot()}
+			return false
+		}
 		if !queued {
 			if err := a.checkNetworkUp(); err != nil {
 				e := a.networkFailure(err)
@@ -265,8 +271,12 @@ func (a *supervisor) control(input controlInput) bool {
 				return false
 			}
 		}
-		a.origin = input.origin
-		a.ownerUID = input.origin.uid
+		if queued {
+			a.queuedOrigin = input.origin
+		} else {
+			a.origin = input.origin
+			a.ownerUID = input.origin.uid
+		}
 		next, effects := session.Next(a.state, a.event(session.Up))
 		if !queued && !slices.ContainsFunc(effects, func(e session.Effect) bool { return e.Kind == session.StartProcess }) {
 			a.releaseNetworkReservation()
@@ -315,7 +325,24 @@ func (a *supervisor) control(input controlInput) bool {
 		a.reduce(e)
 	case "register_link":
 		reply.err = a.registerLink(input)
+	case "start_push":
+		reply.err = a.startPush(input)
+	case "withdraw":
+		if input.attempt == a.state.Attempt && input.ask != nil && a.pending == input.ask {
+			a.cancelPIN()
+		}
 	case "ask":
+		if a.profile.Backend == "native" {
+			a.drainEvents()
+		}
+		if input.ask == nil {
+			reply.code = protocol.Conflict
+			break
+		}
+		if a.profile.Backend == "native" && (input.ask.request.Generation != input.attempt || input.ask.request.Seq == 0 || input.ask.request.Kind != backend.Password && input.ask.request.Kind != backend.Code) {
+			reply.code = protocol.Conflict
+			break
+		}
 		if input.attempt != a.state.Attempt || a.pending != nil || (a.state.Phase != session.Starting && a.state.Phase != session.Authenticating) {
 			input.ask.reply <- pinReply{Cancel: true}
 			reply.code = protocol.Conflict
@@ -326,6 +353,9 @@ func (a *supervisor) control(input controlInput) bool {
 			input.ask.reply <- pinReply{Cancel: true}
 			reply.code = protocol.Internal
 			break
+		}
+		if a.profile.Backend == "native" {
+			input.ask.expires = time.Now().Add(a.state.Deadlines.Human)
 		}
 		input.ask.id = id
 		a.pending = input.ask
@@ -341,6 +371,18 @@ func (a *supervisor) control(input controlInput) bool {
 			break
 		}
 		pending := a.pending
+		secret := input.secret
+		if !pending.expires.IsZero() && !time.Now().Before(pending.expires) {
+			reply.code = protocol.NotFound
+			break
+		}
+		if input.op == "answer" && a.profile.Backend == "native" && pending.request.Kind == backend.Code {
+			secret = bytes.Trim(secret, " \t\r\n\v\f")
+			if len(secret) == 0 || len(secret) > 64 || bytes.IndexFunc(secret, func(c rune) bool { return c < 0x21 || c > 0x7e }) >= 0 {
+				reply.code, reply.detail = protocol.Invalid, "enter 1 to 64 visible ASCII characters"
+				break
+			}
+		}
 		a.server.mu.Lock()
 		delete(a.server.challenges, pending.id)
 		a.server.mu.Unlock()
@@ -349,11 +391,11 @@ func (a *supervisor) control(input controlInput) bool {
 			pending.reply <- pinReply{Cancel: true}
 			a.reduce(a.event(session.ChallengeCancelled))
 		} else {
-			if a.log != nil {
+			if a.profile.Backend != "native" && a.log != nil {
 				a.log.protect(input.secret)
 			}
-			pending.reply <- pinReply{Secret: string(input.secret)}
 			a.reduce(a.event(session.CredentialsAnswered))
+			pending.reply <- pinReply{Secret: bytes.Clone(secret)}
 		}
 	}
 	reply.status = a.snapshot()
@@ -396,13 +438,12 @@ func (a *supervisor) reduce(event session.Event) {
 		}
 	}
 	next, effects := session.Next(a.state, event)
-	if outcome, ok := event.Observation.(backend.Outcome); nativeEvent && ok && outcome.Detail != "" && (next.Failure == outcome.Failure || outcome.Failure == "" && next.Failure == session.ProcessFailure) && next.CleanupRetries == 0 {
-		next.Detail = outcome.Detail
-		for i := range effects {
-			if effects[i].Kind == session.EmitState {
-				effects[i].Detail = outcome.Detail
-			}
+	if a.queuedOrigin != nil && !next.PendingUp {
+		if next.Attempt != a.state.Attempt {
+			a.origin = a.queuedOrigin
+			a.ownerUID = a.origin.uid
 		}
+		a.queuedOrigin = nil
 	}
 	if nativeEvent && next.Phase != a.state.Phase {
 		switch next.Phase {
@@ -440,6 +481,7 @@ func (a *supervisor) effects(effects []session.Effect) {
 					message := "openfortivpn start failed"
 					if a.profile.Backend == "native" {
 						message = "native backend start failed"
+						err = errors.New(message)
 					}
 					a.server.opts.Logger.Error(message, "profile", a.id, "backend", a.profile.Backend, "error", err)
 					detail := "openfortivpn not found or not trusted; see helper log"
@@ -475,7 +517,7 @@ func (a *supervisor) effects(effects []session.Effect) {
 			a.network(e, true)
 		case session.EmitState:
 			code := protocol.Code("")
-			if e.Phase == session.Failed && a.state.Failure == session.AuthFailure && a.state.Detail == "authentication rejected" {
+			if e.Phase == session.Failed && a.state.Failure == session.AuthFailure && a.state.Detail == "authentication rejected" && (a.state.Backend != "native" || a.state.PasswordRejected) {
 				code = backend.AuthenticationFailedCode
 			}
 			if e.Phase == session.Failed && a.state.Failure == session.InterfaceFailure {

@@ -28,7 +28,7 @@ type BackendOptions struct {
 	StopTimeout time.Duration
 }
 
-// Backend assembles password login, PPP and a native device without changing routes.
+// Backend assembles gateway login, PPP and a native device without changing routes.
 // Each Start creates independent credentials, protocol state and transport resources.
 type Backend struct{ options BackendOptions }
 
@@ -65,6 +65,11 @@ func (b *Backend) Start(ctx context.Context, attempt backend.Attempt) (backend.T
 	if p.Backend != "native" || p.MFA.Mode != "none" || attempt.Profile != p.ID || attempt.Generation == 0 || attempt.Hooks.RegisterLink == nil || b.options.StopTimeout <= 0 {
 		return nil, errors.New("invalid native attempt")
 	}
+	return b.newTunnel(ctx, attempt, p)
+}
+
+// newTunnel starts an already admitted attempt with an independent secret slot sequence.
+func (b *Backend) newTunnel(ctx context.Context, attempt backend.Attempt, p profile.Profile) (*Tunnel, error) {
 	client, err := b.options.Client(p)
 	if err != nil {
 		return nil, err
@@ -73,7 +78,7 @@ func (b *Backend) Start(ctx context.Context, attempt backend.Attempt) (backend.T
 		return nil, errors.New("native client factory returned no client")
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	t := &Tunnel{ctx: ctx, cancel: cancel, attempt: attempt, profile: p, options: b.options, client: client, events: make(chan backend.Event, 16), answers: make(chan []byte, 1), activate: make(chan struct{}), done: make(chan struct{})}
+	t := &Tunnel{ctx: ctx, cancel: cancel, attempt: attempt, profile: p, options: b.options, client: client, events: make(chan backend.Event, 16), activate: make(chan struct{}), done: make(chan struct{})}
 	go t.run()
 	return t, nil
 }
@@ -82,41 +87,120 @@ func (b *Backend) Start(ctx context.Context, attempt backend.Attempt) (backend.T
 // Activate opens the data gate only after helper networking succeeds. Stop cancels
 // setup or data forwarding; Wait acknowledges transport shutdown, not device release.
 type Tunnel struct {
-	ctx                                 context.Context
-	cancel                              context.CancelFunc
-	attempt                             backend.Attempt
-	profile                             profile.Profile
-	options                             BackendOptions
-	client                              *Client
-	events                              chan backend.Event
-	answers                             chan []byte
-	activate                            chan struct{}
-	done                                chan struct{}
-	mu                                  sync.Mutex
-	answered, ready, activated, closing bool
-	device                              tun.Device
-	deviceCancel                        context.CancelFunc
-	gateway                             netip.Addr
-	err                                 error
+	ctx                       context.Context
+	cancel                    context.CancelFunc
+	attempt                   backend.Attempt
+	profile                   profile.Profile
+	options                   BackendOptions
+	client                    *Client
+	events                    chan backend.Event
+	slot                      chan []byte
+	request                   backend.Request
+	activate                  chan struct{}
+	done                      chan struct{}
+	mu                        sync.Mutex
+	ready, activated, closing bool
+	device                    tun.Device
+	deviceCancel              context.CancelFunc
+	gateway                   netip.Addr
+	err                       error
 }
 
 // Events returns ordered, bounded observations without passwords or session cookies.
 func (t *Tunnel) Events() <-chan backend.Event { return t.events }
 
-// Answer copies exactly one password while setup is live, rejecting stale requests.
-// The caller retains its bytes; the owned copy is cleared after Login or cancellation.
-func (t *Tunnel) Answer(ctx context.Context, request backend.Request, secret []byte) error {
+// Answer copies a borrowed secret only for the exact live slot on this tunnel.
+func (t *Tunnel) Answer(ctx context.Context, r backend.Request, secret []byte) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if t.ctx.Err() != nil || t.answered || request.Kind != backend.Password || len(secret) == 0 || len(secret) > 4096 {
-		return errors.New("native password request is no longer pending")
+	if t.ctx.Err() != nil || t.slot == nil || r.Generation != t.attempt.Generation || r.Seq != t.request.Seq || r.Kind != t.request.Kind || len(secret) == 0 || len(secret) > 4096 {
+		return errors.New("native challenge is no longer pending")
 	}
-	t.answered = true
-	t.answers <- bytes.Clone(secret)
+	t.slot <- bytes.Clone(secret)
+	t.slot = nil
 	return nil
+}
+
+// requestSecret installs a single-use slot before its event and clears a raced answer on exit.
+func (t *Tunnel) requestSecret(ctx context.Context, kind backend.Kind, prompt string) ([]byte, error) {
+	slot := make(chan []byte, 1)
+	t.mu.Lock()
+	t.slot = slot
+	t.request = backend.Request{Generation: t.attempt.Generation, Seq: t.request.Seq + 1, Kind: kind, Prompt: prompt}
+	r := t.request
+	t.mu.Unlock()
+	defer func() {
+		t.mu.Lock()
+		t.slot = nil
+		select {
+		case abandoned := <-slot:
+			clear(abandoned)
+		default:
+		}
+		t.mu.Unlock()
+	}()
+	t.emit(backend.CredentialRequested{Request: r})
+	select {
+	case owned := <-slot:
+		if err := ctx.Err(); err != nil {
+			clear(owned)
+			return nil, err
+		}
+		return owned, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// ErrNewConnect prevents push retries without fresh authorization from the actor.
+var ErrNewConnect = errors.New("push approval requires a new connect")
+
+// authenticate drives one verified login through at most one push and two code waits.
+func (t *Tunnel) authenticate() (*Connection, error) {
+	ctx := t.ctx
+	password, err := t.requestSecret(ctx, backend.Password, "VPN password")
+	if err != nil {
+		return nil, err
+	}
+	a, err := t.client.beginAuth(ctx, Credentials{Username: t.profile.Username, Realm: t.profile.Realm, Password: password})
+	if err != nil {
+		return nil, err
+	}
+	defer a.close()
+	if a.next != nil && a.next.kind == tokenPush && t.profile.MFA.Mode == "push" {
+		if !t.attempt.Config.PushPermit || t.attempt.Hooks.StartPush == nil {
+			return nil, ErrNewConnect
+		}
+		if err = t.attempt.Hooks.StartPush(ctx); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, ErrNewConnect
+		}
+		if err = a.push(ctx, t.attempt.Config.Human); err != nil {
+			return nil, err
+		}
+	}
+	for a.next != nil {
+		if len(a.next.magic) == 0 {
+			return nil, ErrInvalidReply
+		}
+		prompt := "Enter your second-factor code"
+		if a.codes > 0 {
+			prompt = "Code rejected. Enter a new second-factor code"
+		}
+		owned, err := t.requestSecret(ctx, backend.Code, prompt)
+		if err != nil {
+			return nil, err
+		}
+		if err = a.code(ctx, owned); err != nil {
+			return nil, err
+		}
+	}
+	return a.allocate(ctx)
 }
 
 // Activate enables packet forwarding after durable address, route and DNS application.
@@ -215,28 +299,17 @@ func (t *Tunnel) run() {
 			_ = conn.Logout(ctx)
 			cancel()
 		}
-		t.mu.Lock()
-		select {
-		case secret := <-t.answers:
-			clear(secret)
-		default:
-		}
 		t.cancel()
-		t.mu.Unlock()
 		outcome := t.outcome(t.err)
 		t.emit(outcome)
 		close(t.events)
 		close(t.done)
 	}()
-	t.emit(backend.CredentialRequested{Request: backend.Request{Kind: backend.Password, Prompt: "VPN password"}})
-	var password []byte
-	select {
-	case password = <-t.answers:
-	case <-t.ctx.Done():
+	conn, t.err = t.authenticate()
+	if t.ctx.Err() != nil && errors.Is(t.err, context.Canceled) {
+		t.err = nil
 		return
 	}
-	conn, t.err = t.client.Login(t.ctx, Credentials{Username: t.profile.Username, Password: password, Realm: t.profile.Realm})
-	clear(password)
 	if t.err != nil {
 		return
 	}
@@ -361,18 +434,16 @@ func (t *Tunnel) outcome(err error) backend.Outcome {
 		return backend.Outcome{}
 	}
 	var cert *CertificateRejected
-	var mfa *UnsupportedMFA
+
 	if errors.As(err, &cert) {
 		t.emit(backend.CertificateRejected{Digest: cert.Digest, Subject: cert.Subject, Issuer: cert.Issuer})
 		return backend.Outcome{}
 	}
-	if errors.As(err, &mfa) {
-		t.emit(backend.CredentialRequested{Request: backend.Request{Kind: backend.Code}})
-		return backend.Outcome{Failure: backend.AuthFailure}
-	}
-	if errors.Is(err, ErrAuthentication) {
-		t.emit(backend.AuthFailed{})
-		return backend.Outcome{Failure: backend.AuthFailure}
+	if outcome, ok := AuthOutcome(err); ok {
+		if errors.Is(err, ErrAuthentication) {
+			t.emit(backend.AuthFailed{})
+		}
+		return outcome
 	}
 	if errors.Is(err, ErrTunnelDenied) {
 		t.emit(backend.TunnelModeDenied{})
@@ -401,4 +472,31 @@ func (t *Tunnel) outcome(err error) backend.Outcome {
 		return backend.Outcome{Failure: backend.TimeoutFailure}
 	}
 	return backend.Outcome{ExitCode: 1}
+}
+
+// AuthOutcome translates only recognized authentication errors to fixed public details.
+func AuthOutcome(err error) (backend.Outcome, bool) {
+	var mfa *UnsupportedMFA
+	if errors.As(err, &mfa) {
+		return backend.Outcome{Failure: backend.AuthFailure, Detail: (&UnsupportedMFA{}).Error()}, true
+	}
+	for _, cause := range []error{ErrAuthentication, ErrInvalidReply, ErrSignInRefused, ErrCodeRejected, ErrPushNotApproved, ErrSessionExpired, ErrNewConnect} {
+		if errors.Is(err, cause) {
+			reason := backend.AuthFailure
+			if cause == ErrSessionExpired {
+				reason = backend.TimeoutFailure
+			}
+			return backend.Outcome{Failure: reason, Detail: cause.Error()}, true
+		}
+	}
+	return backend.Outcome{}, false
+}
+
+// LoginShape exposes only native parser diagnostics, not arbitrary error formatters.
+func LoginShape(err error) string {
+	var r *replyError
+	if errors.As(err, &r) {
+		return r.Shape()
+	}
+	return ""
 }

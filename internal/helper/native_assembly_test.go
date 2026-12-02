@@ -276,7 +276,7 @@ func assemblyBackend(t *testing.T, n *assemblyNetwork, mode string) (backend.Bac
 				return
 			}
 			if mode == "mfa" {
-				_, _ = io.WriteString(w, "ret=6&tokeninfo=fixture")
+				_, _ = io.WriteString(w, "ret=6&tokeninfo=fixture-private-body")
 				return
 			}
 			w.Header().Set("Set-Cookie", "SVPNCOOKIE=test-token")
@@ -352,7 +352,7 @@ func assemblyBackend(t *testing.T, n *assemblyNetwork, mode string) (backend.Bac
 
 // startNativeProfile starts a native attempt through the real socket/challenge broker.
 // Password delivery is optional so down can be exercised while the broker waits.
-func startNativeProfile(t *testing.T, c *testClient, id string, answer bool) {
+func startNativeProfile(t *testing.T, c *testClient, id string, answer bool) wireMessage {
 	t.Helper()
 	data := strings.Replace(string(profileJSON(id, "")), `"backend":"openfortivpn"`, `"backend":"native"`, 1)
 	c.success(t, protocol.Request{Op: "profile.put", ProfileJSON: []byte(data)})
@@ -362,6 +362,7 @@ func startNativeProfile(t *testing.T, c *testClient, id string, answer bool) {
 	if answer {
 		c.success(t, protocol.Request{Op: "answer", ChallengeID: challenge.ChallengeID, Secret: "synthetic-password"})
 	}
+	return challenge
 }
 
 // TestNativeAssembly verifies TLS, PPP, durable registration, packet gating, mixed
@@ -473,7 +474,18 @@ func TestNativeFatalOutcomes(t *testing.T) {
 			implementation, _ := assemblyBackend(t, n, mode)
 			h := startHarness(t, nil, func(o *Options) { o.Network = n; o.Backends = map[string]backend.Backend{"native": implementation} })
 			c := h.client(t)
-			startNativeProfile(t, c, "failure", true)
+			challenge := startNativeProfile(t, c, "failure", false)
+			c.success(t, protocol.Request{Op: "subscribe", Logs: true})
+			c.success(t, protocol.Request{Op: "answer", ChallengeID: challenge.ChallengeID, Secret: "synthetic-password"})
+			const shape = "native: status=2xx close=false cookies=0 ret=ret6 tokeninfo=X fields=ret,tokeninfo"
+			if mode == "mfa" {
+				if e := c.event(t, "log", "failure", ""); e.Line != shape {
+					t.Fatal("live gateway shape missing or altered")
+				}
+				if e := c.event(t, "log", "failure", ""); e.Line != "native: terminal error: gateway challenge not supported by native login" {
+					t.Fatal("unsafe live native terminal diagnostic")
+				}
+			}
 			state := "failed"
 			if mode == "trust" {
 				state = "waiting_trust"
@@ -488,7 +500,7 @@ func TestNativeFatalOutcomes(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(h.paths.State, "failure.json")); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("unclean fatal attempt: %v", err)
 			}
-			if mode == "mfa" && !strings.Contains(e.Detail, "second factors") {
+			if mode == "mfa" && e.Detail != "gateway challenge not supported by native login" {
 				t.Fatalf("MFA failure not actionable: %q", e.Detail)
 			}
 			if (e.Code == backend.AuthenticationFailedCode) != (mode == "auth") {
@@ -501,10 +513,13 @@ func TestNativeFatalOutcomes(t *testing.T) {
 			if !strings.Contains(logs, "connecting to gateway") || !strings.Contains(logs, "terminal error:") {
 				t.Fatalf("missing native diagnostics: %s", logs)
 			}
-			for _, secret := range []string{"test-token", "fixture-private-body", "test-password"} {
+			for _, secret := range []string{"test-token", "fixture-private-body", "synthetic-password"} {
 				if strings.Contains(logs, secret) {
 					t.Fatalf("native logs leaked %q", secret)
 				}
+			}
+			if mode == "mfa" && !strings.Contains(logs, shape) {
+				t.Fatal("missing fixed gateway shape")
 			}
 			if mode == "eof" && !strings.Contains(logs, "EOF") {
 				t.Fatalf("terminal EOF missing: %s", logs)
@@ -607,4 +622,162 @@ func TestNativeReconnect(t *testing.T) {
 	}
 	c.success(t, protocol.Request{Op: "down", Profile: "retry"})
 	c.event(t, "state", "retry", "disconnected")
+}
+
+// brokerWorker exposes worker exit and Wait as separate test barriers.
+type brokerWorker struct {
+	events           chan backend.Event
+	waiting, release chan struct{}
+	answers          chan string
+	stopOnce         sync.Once
+	releaseOnce      sync.Once
+}
+
+// Start installs one native code request without admitting an MFA profile.
+func (w *brokerWorker) Start(_ context.Context, a backend.Attempt) (backend.Tunnel, error) {
+	w.events <- backend.CredentialRequested{Request: backend.Request{Kind: backend.Code, Generation: a.Generation, Seq: 1, Prompt: "Enter your second-factor code"}}
+	return w, nil
+}
+
+// Events returns the ordered stream controlled by the test.
+func (w *brokerWorker) Events() <-chan backend.Event { return w.events }
+
+// Answer records the accepted normalized answer without retaining the caller buffer.
+func (w *brokerWorker) Answer(_ context.Context, _ backend.Request, b []byte) error {
+	w.answers <- string(b)
+	return nil
+}
+
+// Stop signals exit exactly once, independently of the Wait acknowledgement.
+func (w *brokerWorker) Stop(context.Context) error {
+	w.stopOnce.Do(func() { close(w.events) })
+	return nil
+}
+
+// Wait acknowledges that withdrawal finished and blocks terminal publication until released.
+func (w *brokerWorker) Wait() error { close(w.waiting); <-w.release; return native.ErrCodeRejected }
+
+// complete releases the Wait barrier once, including during test cleanup.
+func (w *brokerWorker) complete() { w.releaseOnce.Do(func() { close(w.release) }) }
+
+// brokerFixture starts an injected code worker through the ordinary helper socket.
+func brokerFixture(t *testing.T) (*testClient, *brokerWorker, wireMessage) {
+	t.Helper()
+	w := &brokerWorker{events: make(chan backend.Event, 1), answers: make(chan string, 1), waiting: make(chan struct{}), release: make(chan struct{})}
+	h := startHarness(t, nil, func(o *Options) { o.Backends = map[string]backend.Backend{"native": w} })
+	t.Cleanup(func() { w.complete(); _ = w.Stop(context.Background()) })
+	c := h.client(t)
+	data := strings.Replace(string(profileJSON("broker", "")), "openfortivpn", "native", 1)
+	c.success(t, protocol.Request{Op: "profile.put", ProfileJSON: []byte(data)})
+	c.success(t, protocol.Request{Op: "subscribe"})
+	c.success(t, protocol.Request{Op: "up", Profile: "broker"})
+	return c, w, c.event(t, "challenge", "broker", "")
+}
+
+// TestInvalidCodeKeepsID exercises the public validation reply and successful retry.
+func TestInvalidCodeKeepsID(t *testing.T) {
+	c, w, ask := brokerFixture(t)
+	for _, value := range []string{"", "  ", "a b", "a\x7fb", "\u00a0abc", strings.Repeat("x", 65)} {
+		r := c.request(t, protocol.Request{Op: "answer", ChallengeID: ask.ChallengeID, Secret: value})
+		if r.Error == nil || r.Error.Code != protocol.Invalid || r.Error.Message != "enter 1 to 64 visible ASCII characters" {
+			t.Fatal("wrong validation reply", r.Error)
+		}
+	}
+	c.success(t, protocol.Request{Op: "answer", ChallengeID: ask.ChallengeID, Secret: " \t12-34\r\n"})
+	select {
+	case answer := <-w.answers:
+		if answer != "12-34" {
+			t.Fatal("incorrect trimmed answer")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("valid answer did not reach worker")
+	}
+}
+
+// TestWorkerExitWithLivePrompt denies an answer after worker exit but before Wait completes.
+func TestWorkerExitWithLivePrompt(t *testing.T) {
+	c, w, ask := brokerFixture(t)
+	_ = w.Stop(context.Background())
+	select {
+	case <-w.waiting:
+	case <-time.After(time.Second):
+		t.Fatal("bridge did not withdraw before Wait")
+	}
+	r := c.request(t, protocol.Request{Op: "answer", ChallengeID: ask.ChallengeID, Secret: "1234"})
+	if r.Error == nil || r.Error.Code != protocol.NotFound || len(w.answers) != 0 {
+		t.Fatal("worker exit left route active")
+	}
+	w.complete()
+	failure := c.event(t, "state", "broker", "failed")
+	if failure.Detail != "second-factor code rejected" || failure.Code != "" {
+		t.Fatal("code rejection reported as password rejection")
+	}
+}
+
+// reservedWorker records the replacement attempt before exposing its prompt.
+type reservedWorker struct {
+	*brokerWorker
+	starts chan backend.Attempt
+}
+
+// Start records the permit and generation actually delivered to the injected backend.
+func (w reservedWorker) Start(ctx context.Context, a backend.Attempt) (backend.Tunnel, error) {
+	w.starts <- a
+	return w.brokerWorker.Start(ctx, a)
+}
+
+// TestQueuedUpStartsForFirstCaller checks the actor's handoff and actual backend config.
+func TestQueuedUpStartsForFirstCaller(t *testing.T) {
+	for _, cancel := range []bool{false, true} {
+		a := brokerActor(t)
+		dir, err := os.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.server.stateDir, a.server.logDir = dir, dir
+		w := reservedWorker{brokerWorker: &brokerWorker{
+			events: make(chan backend.Event, 1), waiting: make(chan struct{}), release: make(chan struct{}),
+		}, starts: make(chan backend.Attempt, 2)}
+		a.server.opts.Backends = map[string]backend.Backend{"native": w}
+		t.Cleanup(func() {
+			close(a.stopped)
+			w.complete()
+			_ = w.Stop(context.Background())
+			a.children.Wait()
+			if a.log != nil {
+				_ = a.log.Close()
+			}
+			_ = dir.Close()
+		})
+		original, first, second := &connection{uid: 10}, &connection{uid: 20}, &connection{uid: 30}
+		a.origin, a.ownerUID = original, original.uid
+		driveControl(a, controlInput{op: "down", origin: original})
+		for _, caller := range []*connection{first, second} {
+			if reply := driveControl(a, controlInput{op: "up", origin: caller}); reply.code != "" {
+				t.Fatal("queued connect not acknowledged")
+			}
+		}
+		if len(w.starts) != 0 || a.state.PushPermit || !a.snapshotFor(original).Initiated {
+			t.Fatal("reservation started or replaced the old owner before cleanup")
+		}
+		if cancel {
+			driveControl(a, controlInput{op: "down", origin: second})
+		}
+		a.state.Exited, a.state.CleanupStarted = true, true
+		a.reduce(a.event(session.CleanupDone))
+		if cancel {
+			if len(w.starts) != 0 || a.state.PushPermit || a.snapshot().State != session.Disconnected {
+				t.Fatal("down did not cancel the queued generation")
+			}
+			continue
+		}
+		if len(w.starts) != 1 {
+			t.Fatal("cleanup did not start exactly one generation")
+		}
+		attempt := <-w.starts
+		if attempt.Generation != 2 || !attempt.Config.PushPermit || attempt.Config.Human != a.state.Deadlines.Human ||
+			a.ownerUID != first.uid || !a.snapshotFor(first).Initiated || a.snapshotFor(second).Initiated || a.queuedOrigin != nil {
+			t.Fatal("replacement did not inherit the initial reservation")
+		}
+	}
 }

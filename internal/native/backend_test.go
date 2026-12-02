@@ -2,14 +2,20 @@ package native
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"net/netip"
 	"os"
 	"reflect"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/avhn/fortix/internal/backend"
 	"github.com/avhn/fortix/internal/ppp"
+	"github.com/avhn/fortix/internal/profile"
 )
 
 // TestNativeNegotiatedUnnumbered discards every advertised peer before metadata reaches
@@ -69,5 +75,142 @@ func TestOutcomeTimeoutPhase(t *testing.T) {
 	}
 	if got := tunnel.outcome(ppp.ErrRenegotiation); got.Failure != backend.TransportFailure {
 		t.Fatalf("renegotiation is not transport loss: %+v", got)
+	}
+}
+
+// factorTunnel bypasses only profile admission to exercise the real worker against local TLS.
+func factorTunnel(t *testing.T, opts Options, mode string, ack func(context.Context) error) *Tunnel {
+	t.Helper()
+	p := profile.Profile{ID: "work", Username: "fixture", MFA: profile.MFA{Mode: mode}}
+	b := NewBackend(BackendOptions{Client: func(profile.Profile) (*Client, error) { return NewClient(opts) }})
+	attempt := backend.Attempt{Profile: p.ID, Generation: 7, Config: backend.Config{Profile: p, PushPermit: true, Human: time.Second}, Hooks: backend.Hooks{StartPush: ack}}
+	tunnel, err := b.newTunnel(t.Context(), attempt, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tunnel.Stop(context.Background()); _ = tunnel.Wait() })
+	return tunnel
+}
+
+// TestPushAckBeforeWrite checks both successful and refused actor acknowledgements.
+func TestPushAckBeforeWrite(t *testing.T) {
+	for _, grant := range []bool{true, false} {
+		var permitted atomic.Bool
+		var writes atomic.Int32
+		entered, release := make(chan struct{}), make(chan struct{})
+		_, opts := fakeGateway(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.FormValue("ftmpush") == "1" {
+				if !permitted.Load() {
+					t.Error("push written before permit")
+				}
+				writes.Add(1)
+				_, _ = io.WriteString(w, "ret=0")
+				return
+			}
+			_, _ = io.WriteString(w, "ret=2,reqid=q,tokeninfo=ftm_push")
+		})
+		tunnel := factorTunnel(t, opts, "push", func(ctx context.Context) error {
+			close(entered)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			permitted.Store(grant)
+			if !grant {
+				return ErrNewConnect
+			}
+			return nil
+		})
+		r := (<-tunnel.Events()).(backend.CredentialRequested).Request
+		if err := tunnel.Answer(t.Context(), r, []byte("fixture")); err != nil {
+			t.Fatal(err)
+		}
+		<-entered
+		close(release)
+		want := ErrNewConnect
+		if grant {
+			want = ErrPushNotApproved
+		}
+		for event := range tunnel.Events() {
+			out, ok := event.(backend.Outcome)
+			if !ok || out.Detail != want.Error() || out.Failure != backend.AuthFailure {
+				t.Fatalf("unexpected push observation %T", event)
+			}
+		}
+		if !errors.Is(tunnel.Wait(), want) || (writes.Load() == 1) != grant {
+			t.Fatal("incorrect push completion")
+		}
+	}
+}
+
+// TestStaleCodeSequence rejects prior password, code and generation replies before copying.
+func TestStaleCodeSequence(t *testing.T) {
+	_, opts := fakeGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.FormValue("code") != "" {
+			_, _ = io.WriteString(w, "ret=0,tokeninfo=,reqid=q2,magic=m2")
+			return
+		}
+		_, _ = io.WriteString(w, "ret=2,tokeninfo=,reqid=q1,magic=m1")
+	})
+	tunnel := factorTunnel(t, opts, "prompt", nil)
+	var previous backend.Request
+	for i := range 3 {
+		r := (<-tunnel.Events()).(backend.CredentialRequested).Request
+		stale := r
+		stale.Generation--
+		if r.Seq != uint64(i+1) || tunnel.Answer(t.Context(), stale, []byte("1")) == nil || tunnel.Answer(t.Context(), previous, []byte("2")) == nil {
+			t.Fatal("accepted a stale answer")
+		}
+		if err := tunnel.Answer(t.Context(), r, []byte("3")); err != nil {
+			t.Fatal(err)
+		}
+		previous = r
+	}
+	for e := range tunnel.Events() {
+		o, ok := e.(backend.Outcome)
+		if !ok || o.Failure != backend.AuthFailure || o.Detail != ErrCodeRejected.Error() {
+			t.Fatalf("wrong code failure %T", e)
+		}
+	}
+	if !errors.Is(tunnel.Wait(), ErrCodeRejected) {
+		t.Fatal("wrong terminal error")
+	}
+}
+
+// TestNativeAuthOutcomeSignalsPasswordOnly ensures factors cannot emit password rejection.
+func TestNativeAuthOutcomeSignalsPasswordOnly(t *testing.T) {
+	for _, tc := range []struct {
+		err      error
+		failure  backend.Failure
+		password bool
+	}{
+		{ErrAuthentication, backend.AuthFailure, true},
+		{ErrCodeRejected, backend.AuthFailure, false},
+		{ErrPushNotApproved, backend.AuthFailure, false},
+		{ErrSessionExpired, backend.TimeoutFailure, false},
+		{&UnsupportedMFA{}, backend.AuthFailure, false},
+		{ErrInvalidReply, backend.AuthFailure, false},
+		{ErrSignInRefused, backend.AuthFailure, false},
+		{ErrNewConnect, backend.AuthFailure, false},
+	} {
+		tunnel := &Tunnel{ctx: t.Context(), events: make(chan backend.Event, 4)}
+		out := tunnel.outcome(fmt.Errorf("synthetic parser context: %w", tc.err))
+		if out.Failure != tc.failure || out.Detail != tc.err.Error() {
+			t.Fatalf("unstable outcome for %s", tc.err)
+		}
+		if tc.password {
+			select {
+			case event := <-tunnel.Events():
+				if _, ok := event.(backend.AuthFailed); !ok {
+					t.Fatalf("password failure emitted %T", event)
+				}
+			default:
+				t.Fatal("password failure did not emit AuthFailed")
+			}
+		}
+		if len(tunnel.events) != 0 {
+			t.Fatalf("unexpected observation for %s", tc.err)
+		}
 	}
 }

@@ -181,6 +181,9 @@ func (s *Server) dispatch(c *connection, r protocol.Request) protocol.Result {
 		}
 		reply := route.actor.call(controlInput{op: r.Op, origin: c, challengeID: r.ChallengeID, secret: []byte(r.Secret)})
 		if reply.code != "" {
+			if reply.code == protocol.Invalid {
+				return failure(r.ID, reply.code, reply.detail)
+			}
 			return failure(r.ID, reply.code, "challenge is no longer pending")
 		}
 	case "trust":

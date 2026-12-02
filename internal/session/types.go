@@ -78,6 +78,10 @@ type State struct {
 	PendingUp           bool
 	RetryCount          uint32
 	PushRetried         bool
+	PushPermit          bool
+	CodeWaits           int
+	LastAnswer          backend.Kind
+	PasswordRejected    bool
 	RetryDelay          time.Duration
 	TimerID             uint64
 	TimerActive         bool
@@ -130,6 +134,7 @@ const (
 	Reset               EventKind = "reset"
 	Output              EventKind = "output"
 	Challenge           EventKind = "challenge"
+	StartPush           EventKind = "start_push"
 	CredentialsAnswered EventKind = "credentials_answered"
 	ChallengeCancelled  EventKind = "challenge_cancelled"
 	Trust               EventKind = "trust"

@@ -4,6 +4,7 @@ package backend
 
 import (
 	"context"
+	"time"
 
 	"github.com/avhn/fortix/internal/profile"
 )
@@ -37,17 +38,21 @@ type Attempt struct {
 	Hooks      Hooks
 }
 
-// Config contains only a validated profile, never credentials or arbitrary commands.
-// Backend-specific trusted executable paths and injected runners belong to constructors.
+// Config holds a validated profile and attempt limits, never credentials or commands.
+// Human caps the held push read. PushPermit is only a hint; StartPush authorizes it.
 type Config struct {
-	Profile profile.Profile
+	Profile    profile.Profile
+	Human      time.Duration
+	PushPermit bool
 }
 
-// Hooks exposes helper-owned link registration and redacted diagnostic delivery.
-// RegisterLink must persist and acknowledge identity before interface configuration or
-// route mutation; errors abort the attempt. Diagnostic receives only sanitized text,
+// Hooks exposes helper-owned push authorization, link registration and diagnostics.
+// StartPush must acknowledge consumption of a live permit before the native push write.
+// RegisterLink must acknowledge persisted identity before interface or route changes.
+// A refused callback aborts the attempt. Diagnostic receives only sanitized text,
 // never cookies, authentication responses, or secrets. Callbacks belong to the Attempt.
 type Hooks struct {
+	StartPush    func(context.Context) error
 	RegisterLink func(context.Context, LinkIdentity) error
 	Diagnostic   func(string)
 }
@@ -74,11 +79,14 @@ const (
 )
 
 // Request contains bounded, decoded challenge metadata, never a credential response.
+// Generation and Seq bind a native answer to its live slot and never go on the wire.
 // KeyInfo and Prompt are untrusted display data; they cannot authorize another attempt.
 type Request struct {
-	Kind    Kind
-	KeyInfo string
-	Prompt  string
+	Generation uint64 `json:"-"`
+	Seq        uint64 `json:"-"`
+	Kind       Kind
+	KeyInfo    string
+	Prompt     string
 }
 
 // Failure categorizes a terminal cause independently of untrusted diagnostics.

@@ -25,9 +25,10 @@ func Next(s State, e Event) (State, []Effect) {
 	case Up:
 		if s.Phase == Disconnected || (s.Phase == Failed && s.Exited && s.Cleaned) || s.Phase == Backoff {
 			s.RetryCount, s.PushRetried = 0, false
+			s.PushPermit = s.Backend == "native" && s.MFAMode == "push"
 			return beginAttempt(s)
 		}
-		if s.Phase == Stopping && s.Target == Disconnected && s.CleanupRetries == 0 {
+		if s.Phase == Stopping && s.Target == Disconnected && !s.PendingUp && s.CleanupRetries == 0 {
 			s.Wanted, s.PendingUp = true, true
 			return s, []Effect{stateEffect(s)}
 		}
@@ -72,8 +73,18 @@ func Next(s State, e Event) (State, []Effect) {
 		}
 	case Challenge:
 		return challenge(s, e.Request)
+	case StartPush:
+		if s.Phase == Authenticating && s.Backend == "native" && s.MFAMode == "push" && s.PushPermit && s.Wanted {
+			s.PushPermit = false
+			return transition(s, Authenticating, "waiting for push approval", s.Deadlines.Human)
+		}
 	case CredentialsAnswered:
 		if s.Phase == WaitingPassword || s.Phase == WaitingCode {
+			if s.Phase == WaitingCode {
+				s.LastAnswer = backend.Code
+			} else {
+				s.LastAnswer = backend.Password
+			}
 			return transition(s, Authenticating, "authenticating", authDeadline(s))
 		}
 	case ChallengeCancelled:
@@ -120,6 +131,7 @@ func beginAttempt(s State) (State, []Effect) {
 		return s, append(effects, stateEffect(s))
 	}
 	s.Attempt++
+	s.CodeWaits, s.LastAnswer, s.PasswordRejected = 0, "", false
 	s.Wanted, s.PendingUp = true, false
 	s.Exited, s.Cleaned, s.CleanupStarted = false, false, false
 	s.CleanupRetries, s.CleanupRetryPending = 0, false
@@ -161,6 +173,7 @@ func active(phase Phase) bool {
 // down removes desired connectivity and stops active work, or cancels an idle retry.
 // During cleanup it cancels queued Up but preserves cleanup failures and acknowledgements.
 func down(s State) (State, []Effect) {
+	s.PushPermit = false
 	s.Wanted, s.PendingUp = false, false
 	switch {
 	case active(s.Phase):
@@ -177,10 +190,10 @@ func down(s State) (State, []Effect) {
 	}
 }
 
-// authDeadline selects the push/human budget or ordinary authentication budget.
-// Push delivery is not observable, so its duration never implies a delivered prompt.
+// authDeadline gives legacy push its human budget because delivery is not observable.
+// Native answers always start an ordinary authentication budget; StartPush can replace it.
 func authDeadline(s State) time.Duration {
-	if s.MFAMode == "push" {
+	if s.MFAMode == "push" && s.Backend != "native" {
 		return s.Deadlines.Human
 	}
 	return s.Deadlines.Authenticate
@@ -188,12 +201,8 @@ func authDeadline(s State) time.Duration {
 
 // challenge enters password or code waiting from a valid authentication phase.
 // Invalid kinds are ignored. Identical repeated requests cannot reset a live deadline.
-// Native code requests fail with an actionable message rather than switching backend.
+// Native broker requests can open at most two distinct code waits per generation.
 func challenge(s State, request backend.Request) (State, []Effect) {
-	if s.Backend == "native" && request.Kind == backend.Code && active(s.Phase) {
-		s.Failure = AuthFailure
-		return beginStop(s, Failed, "native backend does not support second factors; select openfortivpn")
-	}
 	if s.Phase != Starting && s.Phase != Authenticating && s.Phase != WaitingPassword && s.Phase != WaitingCode {
 		return s, nil
 	}
@@ -205,6 +214,13 @@ func challenge(s State, request backend.Request) (State, []Effect) {
 	}
 	if s.Phase == WaitingPassword || s.Phase == WaitingCode {
 		return s, nil
+	}
+	if s.Backend == "native" && request.Kind == backend.Code {
+		if s.CodeWaits >= 2 {
+			s.Failure = AuthFailure
+			return beginStop(s, Failed, "second-factor code rejected")
+		}
+		s.CodeWaits++
 	}
 	next, effects := transition(s, phase, "credential required", s.Deadlines.Human)
 	prompt := effect(next, EmitChallenge)
@@ -221,6 +237,12 @@ func output(s State, e Event) (State, []Effect) {
 		e.ExitCode, e.Failure, e.Detail = observed.ExitCode, observed.Failure, observed.Detail
 		return processExited(s, e)
 	}
+	// A native AuthFailed observation can only refer to the initial password answer.
+	if s.Backend == "native" && (s.LastAnswer != backend.Password || s.CodeWaits != 0) {
+		if _, rejected := e.Observation.(backend.AuthFailed); rejected {
+			return s, nil
+		}
+	}
 	if s.Phase == Stopping || s.Phase == Backoff || s.Phase == WaitingTrust {
 		if s.Phase == Stopping && s.CleanupRetries > 0 {
 			// Buffered diagnostics cannot hide leaked resources or enable trust/reconnect.
@@ -230,6 +252,10 @@ func output(s State, e Event) (State, []Effect) {
 		target, reason, detail := Phase(""), Failure(""), ""
 		switch observed := e.Observation.(type) {
 		case backend.AuthFailed:
+			if s.Backend == "native" && s.Target == Disconnected {
+				return s, nil
+			}
+			s.PasswordRejected = true
 			target, reason, detail = Failed, AuthFailure, "authentication rejected"
 		case backend.TunnelModeDenied:
 			target, reason, detail = Failed, TunnelFailure, "tunnel mode denied"
@@ -237,15 +263,14 @@ func output(s State, e Event) (State, []Effect) {
 			target, reason, detail = Failed, routeFailure(observed), "pushed route rejected"
 		case backend.OutputFailed:
 			target, reason, detail = Failed, NetworkFailure, "helper log or output stream failed"
-		case backend.CredentialRequested:
-			if s.Backend == "native" && observed.Request.Kind == backend.Code {
-				target, reason, detail = Failed, AuthFailure, "native backend does not support second factors; select openfortivpn"
-			}
 		case backend.PPPFailure:
 			if pppAuthenticationFailure(observed.Message) {
 				target, reason, detail = Failed, AuthFailure, "authentication rejected"
 			}
 		case backend.CertRejected:
+			if s.Backend == "native" && s.Target == Disconnected {
+				return s, nil
+			}
 			if s.Wanted {
 				s.Certificate = observed
 				target, reason, detail = trustTarget(observed), CertFailure, "certificate rejected"
@@ -281,6 +306,7 @@ func output(s State, e Event) (State, []Effect) {
 			return transition(s, Negotiating, "negotiating", s.Deadlines.Negotiate)
 		}
 	case backend.AuthFailed:
+		s.PasswordRejected = true
 		return fail(s, AuthFailure, e.Jitter)
 	case backend.TunnelModeDenied:
 		return fail(s, TunnelFailure, e.Jitter)
@@ -294,6 +320,9 @@ func output(s State, e Event) (State, []Effect) {
 		s.Failure = NetworkFailure
 		return beginStop(s, Failed, "helper log or output stream failed")
 	case backend.CredentialRequested:
+		if s.Backend == "native" {
+			return s, nil
+		}
 		return challenge(s, observed.Request)
 	case backend.Negotiated:
 		if s.Phase == Negotiating {
@@ -399,7 +428,7 @@ func trustTarget(cert backend.CertRejected) Phase {
 // PushRetried is independent of exponential timing and survives successful reconnects.
 func fail(s State, reason Failure, jitter float64) (State, []Effect) {
 	target := Failed
-	if reason == TransportFailure && s.Phase == Connected && s.Wanted && (s.MFAMode != "push" || !s.PushRetried) {
+	if reason == TransportFailure && s.Phase == Connected && s.Wanted && (s.MFAMode != "push" || s.Backend != "native" && !s.PushRetried) {
 		target = Backoff
 		if s.MFAMode == "push" {
 			s.PushRetried = true
@@ -413,6 +442,8 @@ func fail(s State, reason Failure, jitter float64) (State, []Effect) {
 	detail := string(reason) + " failure"
 	if reason == AuthFailure {
 		detail = "authentication rejected"
+	} else if s.Backend == "native" && reason == CancelledFailure {
+		detail = "connection cancelled"
 	}
 	return beginStop(s, target, detail)
 }
@@ -455,9 +486,13 @@ func processExited(s State, e Event) (State, []Effect) {
 				reason = TransportFailure
 			}
 		}
+		if s.Backend == "native" && e.Detail != "" && reason != TransportFailure {
+			s.Failure = reason
+			return beginStop(s, Failed, e.Detail)
+		}
 		return fail(s, reason, e.Jitter)
 	}
-	if e.Failure != "" && e.Failure != TransportFailure && e.Failure != s.Failure && s.CleanupRetries == 0 {
+	if (s.Backend != "native" || s.Target == Backoff) && e.Failure != "" && e.Failure != TransportFailure && e.Failure != s.Failure && s.CleanupRetries == 0 {
 		// A fatal terminal outcome must suppress a previously selected reconnect.
 		s.Failure, s.Target, s.PendingUp = e.Failure, Failed, false
 		s.Detail = string(e.Failure) + " failure"
@@ -486,6 +521,7 @@ func cleanupFailed(s State) (State, []Effect) {
 func finishStop(s State) (State, []Effect) {
 	if s.PendingUp && s.Wanted && s.Target == Disconnected && s.CleanupRetries == 0 {
 		s.RetryCount, s.PushRetried = 0, false
+		s.PushPermit = s.Backend == "native" && s.MFAMode == "push"
 		return beginAttempt(s)
 	}
 	target := s.Target
@@ -542,6 +578,10 @@ func deadline(s State, e Event) (State, []Effect) {
 		}
 	default:
 		if active(s.Phase) {
+			if s.Backend == "native" && s.Phase == Authenticating && s.Detail == "waiting for push approval" {
+				s.Failure = TimeoutFailure
+				return beginStop(s, Failed, "push not approved; reconnect in prompt mode to enter a code")
+			}
 			return fail(s, TimeoutFailure, e.Jitter)
 		}
 	}
