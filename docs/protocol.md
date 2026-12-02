@@ -118,21 +118,23 @@ credentials are never replayed through another backend.
 
 Success requires HTTP 200 and one usable `SVPNCOOKIE` with no duplicate cookies
 of that name. Expired or malformed cookies are not usable. For a reply carrying a
-usable cookie, the body-size limit still applies, but a body that does not start
-with an ASCII `key=` pair (including HTML landing content) is opaque. In comma
-forms, commas and line breaks delimit fields; ampersands inside `redir` queries
-are inert. Without commas, ampersands and line breaks delimit fields, including
-any fields after `redir`. Mixed or ambiguous separators, empty field names, and
-bare known keys reject either form. Top-level `tokeninfo`, `reqid`, `magic`,
-`polid`, `chal_msg`, and `challenge` fields reject a cookie-bearing reply; `ret`
-may be absent or appear once with value `1`. Other field values are inert.
+usable cookie, commas, ampersands, CR, and LF delimit segments throughout the
+bounded body. Each segment is trimmed of ASCII whitespace and one leading UTF-8
+BOM. The case-sensitive key is the text before the first `=`. A `tokeninfo`,
+`reqid`, `magic`, `polid`, `chal_msg`, or `challenge` field, or a bare `challenge`
+segment, rejects the reply. `ret` may be absent or appear once with value `1`.
+Other segments are inert, with no field-count or duplicate-key limit. This allows
+ordinary redirect parameters and HTML markup without exempting any part of the
+body from the scan.
 
-A rejected reply with one distinct usable cookie value gets one best-effort
-logout, even if that value was repeated. No logout is attempted if multiple
-distinct usable values make the session ambiguous. A rejected reply never
-allocates a tunnel. Without a usable cookie, explicit rejection maps to password,
-code, or push errors, and valid challenge fields permit only the matching
-continuation. Malformed or unsupported shapes fail closed.
+A rejected reply's cookie is only used for one best-effort `GET /remote/logout`
+if there is one distinct usable value, even if that value was repeated. No logout
+is attempted if multiple distinct usable values make the session ambiguous. A
+rejected reply never allocates a tunnel. Without a usable cookie, the strict
+parser skips leading ASCII whitespace and one leading UTF-8 BOM before parsing
+each segment. Explicit rejection maps to password, code, or push errors, and valid
+challenge fields permit only the matching continuation. Malformed or unsupported
+shapes fail closed.
 
 Push is sent at most once per explicit connect and is not automatically retried.
 An accepted push cookie ends the human approval wait and starts the negotiation

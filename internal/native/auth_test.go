@@ -15,11 +15,20 @@ import (
 	"time"
 )
 
+// These reply fixtures exercise both classification and cleanup of rejected sessions.
+const (
+	redirectWithChallenge = "ret=1&redir=/portal?lang=en&tokeninfo=ftm_push&reqid=q"
+	redirectWithDenial    = "redir=/portal?lang=en&ret=0&chal_msg=Denied, retry"
+	crlfDenial            = "\r\nret=0,chal_msg=Denied"
+	spacePush             = " ret=2,tokeninfo=ftm_push,reqid=q"
+	bomDenial             = "\xEF\xBB\xBFret=0"
+)
+
 // TestAuthDecisionMatrix pins stage-specific failures and valid continuation shapes.
 func TestAuthDecisionMatrix(t *testing.T) {
 	const code = "ret=2,tokeninfo=,reqid=q,magic=m"
 	const push = "ret=2,tokeninfo=ftm_push,reqid=q"
-	for _, tc := range []struct {
+	for i, tc := range []struct {
 		stage        loginStage
 		status       int
 		body, cookie string
@@ -41,23 +50,45 @@ func TestAuthDecisionMatrix(t *testing.T) {
 		{passwordStage, 200, code, "SVPNCOOKIE=; Max-Age=2", ErrInvalidReply},
 		{passwordStage, 200, code, "SVPNCOOKIE=x; Max-Age=0", ErrInvalidReply},
 		{passwordStage, 200, code, "SVPNCOOKIE=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=10", ErrInvalidReply},
+		{passwordStage, 200, "", "SVPNCOOKIE=x", nil},
+		{passwordStage, 200, "", "", ErrInvalidReply},
+		{passwordStage, 200, "ret=1", "SVPNCOOKIE=x", nil},
 		{passwordStage, 200, "<html>challenge portal</html>", "SVPNCOOKIE=x", nil},
-		{passwordStage, 200, "<html>a&=b\n==\nchallenge\n</html>", "SVPNCOOKIE=x", nil},
-		{passwordStage, 200, "ret=1&redir=/portal?lang=en&tokeninfo=ftm_push&reqid=q", "SVPNCOOKIE=x", ErrInvalidReply},
+		{passwordStage, 200, "<html>a&=b\n==\n</html>", "SVPNCOOKIE=x", nil},
+		{passwordStage, 200, "<html>a&=b\n==\nchallenge\n</html>", "SVPNCOOKIE=x", ErrInvalidReply},
+		{passwordStage, 200, redirectWithChallenge, "SVPNCOOKIE=x", ErrInvalidReply},
+		{passwordStage, 200, redirectWithChallenge, "", ErrInvalidReply},
+		{passwordStage, 200, redirectWithDenial, "SVPNCOOKIE=x", ErrInvalidReply},
+		{passwordStage, 200, redirectWithDenial, "", ErrInvalidReply}, // The strict parser rejects the bare "retry" segment.
+		{passwordStage, 200, "redir=/portal?lang=en&ret=0&chal_msg=Denied", "", ErrAuthentication},
+		{passwordStage, 200, crlfDenial, "SVPNCOOKIE=x", ErrInvalidReply},
+		{passwordStage, 200, crlfDenial, "", ErrAuthentication},
+		{passwordStage, 200, spacePush, "SVPNCOOKIE=x", ErrInvalidReply},
+		{passwordStage, 200, spacePush, "", nil},
+		{passwordStage, 200, bomDenial, "SVPNCOOKIE=x", ErrInvalidReply},
+		{passwordStage, 200, bomDenial, "", ErrAuthentication},
 		{passwordStage, 200, "ret=1&redir=/portal?lang=en&portal=x", "SVPNCOOKIE=x", nil},
-		{passwordStage, 200, "ret=1,portal=x&peer=y", "SVPNCOOKIE=x", ErrInvalidReply},
-		{passwordStage, 200, "ret=1&portal=x,peer=y", "SVPNCOOKIE=x", ErrInvalidReply},
-		{passwordStage, 200, "ret=1,=unexpected", "SVPNCOOKIE=x", ErrInvalidReply},
-		{passwordStage, 200, "ret=1&=unexpected", "SVPNCOOKIE=x", ErrInvalidReply},
-		{passwordStage, 200, "ret=1,portal", "SVPNCOOKIE=x", ErrInvalidReply},
+		{passwordStage, 200, "ret=1,portal=x&peer=y", "SVPNCOOKIE=x", nil},
+		{passwordStage, 200, "ret=1&portal=x,peer=y", "SVPNCOOKIE=x", nil},
+		{passwordStage, 200, "ret=1,=unexpected", "SVPNCOOKIE=x", nil},
+		{passwordStage, 200, "ret=1&=unexpected", "SVPNCOOKIE=x", nil},
+		{passwordStage, 200, "ret=1,portal,ret,tokeninfo", "SVPNCOOKIE=x", nil},
 		{passwordStage, 200, "ret=1&challenge", "SVPNCOOKIE=x", ErrInvalidReply},
 		{passwordStage, 200, "ret=1,portal=x\r\npeer=y", "SVPNCOOKIE=x", nil},
-		{passwordStage, 200, "ret=1,redir=/remote/hostcheck_install?auth_type=1&portal=full-access&rip=192.0.2.1&ret=0&polid=1", "SVPNCOOKIE=x", nil},
+		{passwordStage, 200, "ret=1,redir=/remote/hostcheck_install?auth_type=1&portal=x&rip=y", "SVPNCOOKIE=x", nil},
+		{passwordStage, 200, "ret=1,redir=/remote/hostcheck_install?auth_type=1&portal=x&rip=y", "", ErrInvalidReply},
+		{passwordStage, 200, "ret=1,redir=/remote/hostcheck_install?auth_type=1&portal=full-access&rip=192.0.2.1&ret=0&polid=1", "SVPNCOOKIE=x", ErrInvalidReply},
 		{passwordStage, 200, "ret=1,redir=/remote/hostcheck_install?auth_type=1&portal=full-access,challenge=form", "SVPNCOOKIE=x", ErrInvalidReply},
 		{passwordStage, 200, "ret=1&portal=full-access&peer=peer&grp=group&portal=other", "SVPNCOOKIE=x", nil},
 		{passwordStage, 200, "<html><body data-options='" + strings.Repeat("&class=fixture", 65) + "'></body></html>", "SVPNCOOKIE=x", nil},
+		{passwordStage, 200, "<html><body data-options='" + strings.Repeat("&class=fixture", 65) + "'></body></html>", "", ErrInvalidReply},
 		{passwordStage, 200, "ret=1,chal_msg=fixture", "SVPNCOOKIE=x", ErrInvalidReply},
 		{passwordStage, 200, "ret=1&ret=1", "SVPNCOOKIE=x", ErrInvalidReply},
+		{passwordStage, 200, " ,\t\xEF\xBB\xBF ret=1 \v\f&peer=bXk=&Ret=0&ret =0", "SVPNCOOKIE=x", nil},
+		{passwordStage, 200, " \xEF\xBB\xBF ret=0", "", ErrAuthentication},
+		{passwordStage, 200, "ret=1\r \xEF\xBB\xBF challenge \t", "SVPNCOOKIE=x", ErrInvalidReply},
+		{passwordStage, 200, "ret=1\n\t\xEF\xBB\xBF  ret=1 ", "SVPNCOOKIE=x", ErrInvalidReply},
+		{passwordStage, 200, "ret= 1", "SVPNCOOKIE=x", ErrInvalidReply},
 		{passwordStage, 200, "ret=0", "", ErrAuthentication},
 		{passwordStage, 200, "ret=0&=unexpected", "", ErrInvalidReply},
 		{passwordStage, 200, "ret=0&chal_msg=fixture", "", ErrAuthentication},
@@ -93,13 +124,13 @@ func TestAuthDecisionMatrix(t *testing.T) {
 			matches = errors.As(err, &unsupported)
 		}
 		if !matches {
-			t.Errorf("stage %d status %d: got %v want %v", tc.stage, tc.status, err, tc.want)
+			t.Errorf("row %d stage %d status %d: got %v want %v", i, tc.stage, tc.status, err, tc.want)
 		}
-		if err == nil && (a.cookie != "") == (a.next != nil) {
-			t.Fatal("expected exactly one successor")
+		if err == nil && (a.cookie != "") == (a.next != nil) || err != nil && a.next != nil {
+			t.Errorf("row %d: wrong successor ownership", i)
 		}
 		if errors.Is(err, ErrAuthentication) != (tc.want == ErrAuthentication) {
-			t.Fatal("wrong password rejection class")
+			t.Errorf("row %d: wrong password rejection class", i)
 		}
 		a.discardNext()
 	}
@@ -107,16 +138,27 @@ func TestAuthDecisionMatrix(t *testing.T) {
 
 // TestLoginShape excludes every raw value and uses fixed names and semantic labels.
 func TestLoginShape(t *testing.T) {
-	r, err := parseReply(&http.Response{StatusCode: 200, Close: true}, []byte("ret=47,tokeninfo=PRIVATE,reqid=PRIVATE,chal_msg=PRIVATE"))
+	const body = "ret=47,tokeninfo=PRIVATE,reqid=PRIVATE,chal_msg=PRIVATE"
+	res := &http.Response{StatusCode: 200, Close: true, Header: make(http.Header)}
+	r, err := parseReply(res, []byte(body))
 	if err != nil || r.shape() != "status=2xx close=true cookies=0 ret=other tokeninfo=X fields=reqid,ret,tokeninfo" {
 		t.Fatalf("unexpected diagnostic: %v %s", err, r.shape())
 	}
+	res.Header.Set("Set-Cookie", "SVPNCOOKIE=fixture")
+	var a authAttempt
+	err = a.accept(t.Context(), passwordStage, res, []byte("<html>\n"+body))
+	if !errors.Is(err, ErrInvalidReply) || LoginShape(err) != "status=2xx close=true cookies=1 ret=other tokeninfo=X fields=reqid,ret,tokeninfo" {
+		t.Fatalf("unexpected cookie-bearing diagnostic: %v %s", err, LoginShape(err))
+	}
 }
 
-// FuzzLoginReply checks bounded parsing and exclusive ownership on every transition.
+// FuzzLoginReply checks bounded parsing, exclusive ownership, and conflicting auth segments.
 func FuzzLoginReply(f *testing.F) {
 	f.Add("ret=2,tokeninfo=,reqid=%2B,magic=a+b", "SVPNCOOKIE=; Max-Age=0")
 	f.Add("<html/>", "SVPNCOOKIE=x")
+	f.Add(redirectWithChallenge, "SVPNCOOKIE=x")
+	f.Add(redirectWithDenial, "SVPNCOOKIE=x")
+	f.Add(bomDenial, "SVPNCOOKIE=x")
 	f.Fuzz(func(t *testing.T, body, cookie string) {
 		if len(cookie) > maxHTTPHeader {
 			return
@@ -128,10 +170,26 @@ func FuzzLoginReply(f *testing.F) {
 		if err != nil {
 			return
 		}
+		conflict := false
+		if r.cookie != "" {
+			const space = " \t\v\f\r\n"
+			for part := range strings.FieldsFuncSeq(body, func(c rune) bool { return strings.ContainsRune(",&\r\n", c) }) {
+				part = strings.Trim(strings.TrimPrefix(strings.Trim(part, space), "\xEF\xBB\xBF"), space)
+				if part == "ret=0" || strings.HasPrefix(part, "tokeninfo=") {
+					conflict = true
+					break
+				}
+			}
+		}
 		for _, stage := range []loginStage{passwordStage, pushStage, codeStage} {
 			a := authAttempt{codes: 1, cookie: r.cookie}
-			if err = a.decide(stage, r); err == nil && (a.cookie != "") == (a.next != nil) {
-				t.Fatal("ambiguous transition")
+			if err = a.decide(stage, r); err == nil {
+				if conflict {
+					t.Fatal("accepted cookie with conflicting auth segment")
+				}
+				if (a.cookie != "") == (a.next != nil) {
+					t.Fatal("ambiguous transition")
+				}
 			}
 			a.discardNext()
 		}

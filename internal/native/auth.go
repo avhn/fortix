@@ -190,34 +190,61 @@ type loginReply struct {
 	htmlForm        bool
 }
 
-// cookieBodySeparators distinguishes an opaque landing page from a form with an ASCII key prefix.
-// A comma form leaves ampersands in redirect queries intact; an ampersand form never does.
-func cookieBodySeparators(body []byte) string {
-	key, _, has := bytes.Cut(body, []byte("="))
-	if !has || len(key) == 0 {
-		return ""
+// loginWhitespace is the ASCII whitespace permitted at segment edges.
+const loginWhitespace = " \t\v\f\r\n"
+
+// loginSeparator identifies segment boundaries without guessing the reply format.
+func loginSeparator(c rune) bool { return c == ',' || c == '&' || c == '\r' || c == '\n' }
+
+// trimLoginPrefix skips leading ASCII whitespace and one UTF-8 BOM before a field.
+func trimLoginPrefix(part []byte) []byte {
+	part = bytes.TrimLeft(part, loginWhitespace)
+	if after, ok := bytes.CutPrefix(part, []byte("\xEF\xBB\xBF")); ok {
+		part = bytes.TrimLeft(after, loginWhitespace)
 	}
-	for _, b := range key {
-		switch {
-		case b >= 'a' && b <= 'z', b >= 'A' && b <= 'Z', b >= '0' && b <= '9', b == '_', b == '-', b == '.':
-		default:
-			return ""
-		}
-	}
-	if bytes.ContainsRune(body, ',') {
-		return ",\r\n"
-	}
-	return "&\r\n"
+	return part
 }
 
-// commaField permits ampersands only within an identifiable redirect query, not as mixed separators.
-func commaField(part, name []byte) bool {
-	amp := bytes.IndexByte(part, '&')
-	if amp < 0 {
-		return true
+// recordField retains a known field for classification or a value-free diagnostic.
+func (r *loginReply) recordField(key string, value []byte) {
+	r.fields[key] = value
+	if key == "tokeninfo" {
+		switch string(value) {
+		case "":
+			r.token = tokenEmpty
+		case "ftm_push":
+			r.token = tokenPush
+		default:
+			r.token = tokenUnknown
+		}
 	}
-	query := bytes.IndexByte(part, '?')
-	return bytes.Equal(name, []byte("redir")) && query >= 0 && query < amp
+}
+
+// scanCookieBody rejects auth segments that contradict success and ignores all other text.
+func (r *loginReply) scanCookieBody(body []byte) error {
+	var err error
+	for part := range bytes.FieldsFuncSeq(body, loginSeparator) {
+		part = bytes.TrimRight(trimLoginPrefix(part), loginWhitespace)
+		name, value, has := bytes.Cut(part, []byte("="))
+		if !has && !bytes.Equal(name, []byte("challenge")) {
+			continue
+		}
+		switch string(name) {
+		case "ret":
+			if _, seen := r.fields["ret"]; seen || !bytes.Equal(value, []byte("1")) {
+				err = ErrInvalidReply
+			}
+		case "tokeninfo", "reqid", "magic", "polid", "chal_msg", "challenge":
+			err = ErrInvalidReply
+		default:
+			continue
+		}
+		// Keep the first occurrence of each auth key for the shape diagnostic.
+		if _, seen := r.fields[string(name)]; !seen {
+			r.recordField(string(name), value)
+		}
+	}
+	return err
 }
 
 // parseReply recognizes complete fields without decoding literal percent or plus bytes.
@@ -229,49 +256,26 @@ func parseReply(res *http.Response, body []byte) (loginReply, error) {
 		return r, ErrInvalidReply
 	}
 	r.htmlForm = res.StatusCode == 401 && bytes.Contains(bytes.ToLower(body), []byte("<form"))
-	separators := ",&\r\n"
 	if r.cookie != "" {
-		separators = cookieBodySeparators(body)
-		if separators == "" {
-			return r, err
+		if scanErr := r.scanCookieBody(body); scanErr != nil {
+			return r, scanErr
 		}
+		return r, err
 	}
 	count := 0
-	for len(body) > 0 {
-		part := body
-		if i := bytes.IndexAny(body, separators); i >= 0 {
-			part, body = body[:i], body[i+1:]
-		} else {
-			body = nil
-		}
+	for part := range bytes.FieldsFuncSeq(body, loginSeparator) {
+		part = trimLoginPrefix(part)
 		if len(part) == 0 {
 			continue
 		}
 		name, v, has := bytes.Cut(part, []byte("="))
-		if len(name) == 0 {
+		if len(name) == 0 || !r.htmlForm && (!has && r.status == 200 || has && bytes.IndexFunc(part, loginControl) >= 0) {
 			return r, ErrInvalidReply
 		}
-		if r.cookie != "" {
-			if separators[0] == ',' && !commaField(part, name) {
+		if has {
+			count++
+			if count > 64 {
 				return r, ErrInvalidReply
-			}
-			switch string(name) {
-			case "redir", "grp", "portal", "peer":
-				if !has {
-					return r, ErrInvalidReply
-				}
-				continue
-			}
-			// Only auth fields matter with a cookie; the body-size limit bounds inert text.
-		} else {
-			if !r.htmlForm && (!has && r.status == 200 || has && bytes.IndexFunc(part, loginControl) >= 0) {
-				return r, ErrInvalidReply
-			}
-			if has {
-				count++
-				if count > 64 {
-					return r, ErrInvalidReply
-				}
 			}
 		}
 		for _, key := range loginKeys {
@@ -281,17 +285,7 @@ func parseReply(res *http.Response, body []byte) (loginReply, error) {
 			if _, dup := r.fields[key]; !has || dup || len(v) > 2048 || bytes.IndexFunc(v, loginControl) >= 0 {
 				return r, ErrInvalidReply
 			}
-			r.fields[key] = v
-			if key == "tokeninfo" {
-				switch string(v) {
-				case "":
-					r.token = tokenEmpty
-				case "ftm_push":
-					r.token = tokenPush
-				default:
-					r.token = tokenUnknown
-				}
-			}
+			r.recordField(key, v)
 			break
 		}
 	}
@@ -465,9 +459,6 @@ func (a *authAttempt) decide(stage loginStage, r loginReply) error {
 		extra--
 	}
 	a.closing = r.closing
-	if r.cookies > 0 && (extra != 0 || hasRet && ret != "1") {
-		return ErrInvalidReply
-	}
 	if named || ret == "6" || r.htmlForm {
 		return &UnsupportedMFA{}
 	}

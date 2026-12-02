@@ -662,9 +662,13 @@ func TestRejectedLoginLogsOut(t *testing.T) {
 		cookies     []string
 		wantLogouts int32
 	}{
-		{"challenge with cookie", "ret=1&chal_msg=fixture", 200, ErrInvalidReply, nil, 1},
-		{"ambiguous comma form", "ret=1,portal=x&peer=y", 200, ErrInvalidReply, nil, 1},
-		{"ampersand form with auth fields", "ret=1&redir=/portal?lang=en&tokeninfo=ftm_push&reqid=q", 200, ErrInvalidReply, nil, 1},
+		{"message with cookie", "ret=1&chal_msg=fixture", 200, ErrInvalidReply, nil, 1},
+		{"redirect with challenge", redirectWithChallenge, 200, ErrInvalidReply, nil, 1},
+		{"redirect with denial", redirectWithDenial, 200, ErrInvalidReply, nil, 1},
+		{"denial after CRLF", crlfDenial, 200, ErrInvalidReply, nil, 1},
+		{"push challenge after space", spacePush, 200, ErrInvalidReply, nil, 1},
+		{"denial after BOM", bomDenial, 200, ErrInvalidReply, nil, 1},
+		{"bare challenge in HTML", "<html>a&=b\n==\nchallenge\n</html>", 200, ErrInvalidReply, nil, 1},
 		{"duplicate auth field", "ret=1&ret=1", 200, ErrInvalidReply, nil, 1},
 		{"oversized", strings.Repeat("x", maxLoginBody+1), 200, ErrInvalidReply, nil, 1},
 		{"refused", "", 403, ErrSignInRefused, nil, 1},
