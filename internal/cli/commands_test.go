@@ -189,7 +189,7 @@ func TestUpCredentials(t *testing.T) {
 				case "subscribe":
 					return nil, nil, nil
 				case "up":
-					return map[string]any{"attempt": 1}, []protocol.Event{{Type: "state", Profile: "work", Attempt: 1, State: "starting"}, {Type: "challenge", Profile: "work", Attempt: 1, ChallengeID: "password", Kind: "password"}}, nil
+					return map[string]any{"attempt": 1}, []protocol.Event{{Type: "state", Profile: "work", Attempt: 1, State: "starting", Initiated: true}, {Type: "challenge", Profile: "work", Attempt: 1, ChallengeID: "password", Kind: "password"}}, nil
 				case "status":
 					return []statusEntry{{Profile: "work", Attempt: 1, State: state}}, nil, nil
 				case "down":
@@ -283,10 +283,10 @@ func TestTrustFlow(t *testing.T) {
 				case "subscribe":
 					return nil, nil, nil
 				case "status":
-					return []statusEntry{{Profile: "work", Attempt: attempt, State: state}}, nil, nil
+					return []statusEntry{{Profile: "work", Attempt: attempt, State: state, Initiated: state == "waiting_trust"}}, nil, nil
 				case "up":
 					state = "waiting_trust"
-					return map[string]any{"attempt": attempt}, []protocol.Event{{Type: "state", Profile: "work", Attempt: attempt, State: "waiting_trust"}, {Type: "cert", Profile: "work", Attempt: attempt, Digest: digest, Subject: "CN=vpn.example.com", Issuer: "CN=Example CA"}}, nil
+					return map[string]any{"attempt": attempt}, []protocol.Event{{Type: "state", Profile: "work", Attempt: attempt, State: "starting", Initiated: true}, {Type: "state", Profile: "work", Attempt: attempt, State: "waiting_trust", Initiated: true}, {Type: "cert", Profile: "work", Attempt: attempt, Digest: digest, Subject: "CN=vpn.example.com", Issuer: "CN=Example CA"}}, nil
 				case "trust":
 					trusted = req.Digest == digest
 					attempt++
@@ -453,6 +453,9 @@ func TestHelpAndUsage(t *testing.T) {
 		if code != 0 || !strings.Contains(out, "usage:") || diag != "" {
 			t.Fatalf("%v: %d %s", args, code, diag)
 		}
+		if cmd[0] == "trust" && !strings.Contains(out, "\ntrust reconnects and may send a push approval\n") {
+			t.Fatalf("missing trust reconnect notice in %q", out)
+		}
 	}
 	for _, args := range [][]string{{"up"}, {"up", "work", "--all"}, {"up", "work", "work"}, {"up", "../work"}, {"down"}, {"status", "extra"}, {"logs", "work", "--lines", "501"}, {"profile", "show"}, {"trust", "work", "--unknown"}} {
 		code, _, _ := runCommand(t, args, Options{})
@@ -528,7 +531,7 @@ func TestLockedKeyring(t *testing.T) {
 		case "status":
 			return []statusEntry{}, nil, nil
 		case "up":
-			return map[string]any{"attempt": 1}, []protocol.Event{{Type: "challenge", Profile: "work", Attempt: 1, ChallengeID: "c", Kind: "password"}}, nil
+			return map[string]any{"attempt": 1}, []protocol.Event{{Type: "state", Profile: "work", Attempt: 1, State: "starting", Initiated: true}, {Type: "challenge", Profile: "work", Attempt: 1, ChallengeID: "c", Kind: "password"}}, nil
 		case "answer":
 			return nil, []protocol.Event{{Type: "state", Profile: "work", Attempt: 1, State: "connected"}}, nil
 		}
@@ -617,14 +620,14 @@ func TestTrustRecapture(t *testing.T) {
 				case "subscribe":
 					return nil, nil, nil
 				case "status":
-					return []statusEntry{{Profile: "work", Attempt: 2, State: state}}, nil, nil
+					return []statusEntry{{Profile: "work", Attempt: 2, State: state, Initiated: down}}, nil, nil
 				case "down":
 					down = true
 					state = "disconnected"
 					return nil, nil, nil
 				case "up":
 					state = "waiting_trust"
-					return map[string]any{"attempt": 2}, []protocol.Event{{Type: "cert", Profile: "work", Attempt: 2, Digest: strings.Repeat("b", 64), Subject: "CN=vpn.example.com", Issuer: "CN=Example CA"}}, nil
+					return map[string]any{"attempt": 2}, []protocol.Event{{Type: "state", Profile: "work", Attempt: 2, State: "starting", Initiated: true}, {Type: "cert", Profile: "work", Attempt: 2, Digest: strings.Repeat("b", 64), Subject: "CN=vpn.example.com", Issuer: "CN=Example CA"}}, nil
 				case "trust":
 					return nil, []protocol.Event{{Type: "state", Profile: "work", Attempt: 3, State: "connected"}}, nil
 				}

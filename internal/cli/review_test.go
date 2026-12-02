@@ -62,6 +62,9 @@ func TestLogsDuringPrompt(t *testing.T) {
 			case "up":
 				started = true
 				data = map[string]any{"attempt": 1}
+				if err := protocol.Write(remote, protocol.Event{Type: "state", Profile: "work", Attempt: 1, State: "starting", Initiated: true}); err != nil {
+					return
+				}
 				if err := protocol.Write(remote, protocol.Event{Type: "challenge", Profile: "work", Attempt: 1, ChallengeID: "password", Kind: "password"}); err != nil {
 					return
 				}
@@ -113,25 +116,28 @@ func (p cancellingPrompt) Password(ctx context.Context, _ string, _ bool) (strin
 // Confirm declines unused certificate confirmation for this password-only fixture.
 func (cancellingPrompt) Confirm(context.Context, string) (bool, error) { return false, nil }
 
-// TestCancelledPromptCleanup checks that both cleanup requests reach the helper after Ctrl-C.
-// A rejected down request warns explicitly that the attempt may remain active.
+// TestCancelledPromptCleanup checks that Ctrl-C cancels only the owned challenge.
+// A rejected cancellation warns that the attempt may remain active.
 func TestCancelledPromptCleanup(t *testing.T) {
-	for _, failDown := range []bool{false, true} {
-		t.Run(map[bool]string{false: "stopped", true: "stop failed"}[failDown], func(t *testing.T) {
-			cancelled, stopped := false, false
+	for _, failCancel := range []bool{false, true} {
+		t.Run(map[bool]string{false: "cancelled", true: "cancel failed"}[failCancel], func(t *testing.T) {
+			cancelled := false
 			socket := fakeSocket(t, func(req protocol.Request) (any, []protocol.Event, *protocol.Error) {
 				switch req.Op {
 				case "up":
-					return map[string]any{"attempt": 1}, []protocol.Event{{Type: "challenge", Profile: "work", Attempt: 1, ChallengeID: "password", Kind: "password"}}, nil
+					return map[string]any{"attempt": 1}, []protocol.Event{
+						{Type: "state", Profile: "work", Attempt: 1, Initiated: true, State: "starting"},
+						{Type: "challenge", Profile: "work", Attempt: 1, ChallengeID: "password", Kind: "password"},
+					}, nil
 				case "status":
 					return []statusEntry{}, nil, nil
 				case "cancel":
-					cancelled = true
-				case "down":
-					stopped = req.Profile == "work"
-					if failDown {
-						return nil, nil, &protocol.Error{Code: protocol.Internal, Message: "stop failed"}
+					cancelled = req.ChallengeID == "password"
+					if failCancel {
+						return nil, nil, &protocol.Error{Code: protocol.NotFound, Message: "challenge is no longer pending"}
 					}
+				case "down":
+					t.Error("prompt cleanup sent a profile-wide down")
 				}
 				return nil, nil, nil
 			})
@@ -139,10 +145,10 @@ func TestCancelledPromptCleanup(t *testing.T) {
 			defer cancel()
 			var diag bytes.Buffer
 			code := RunContext(ctx, []string{"up", "work"}, io.Discard, &diag, testOptions(socket, &secrets.Memory{}, cancellingPrompt{cancel}, false))
-			if code != 1 || !cancelled || !stopped || !strings.Contains(diag.String(), "context canceled") {
-				t.Fatalf("code %d cancel %v down %v diagnostics %s", code, cancelled, stopped, &diag)
+			if code != 1 || !cancelled || !strings.Contains(diag.String(), "context canceled") {
+				t.Fatalf("code %d cancel %v diagnostics %s", code, cancelled, &diag)
 			}
-			if failDown != strings.Contains(diag.String(), "attempt left running; use fortix down work") {
+			if failCancel != strings.Contains(diag.String(), "attempt left running; use fortix down work") {
 				t.Fatal(diag.String())
 			}
 		})
