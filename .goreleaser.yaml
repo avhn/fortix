@@ -57,7 +57,7 @@ nfpms:
     license: GPL-3.0-or-later
     bindir: /usr/libexec/fortix
     dependencies: [iproute2]
-    recommends: [openfortivpn, ppp]
+    suggests: [openfortivpn, ppp]
     contents:
       - src: LICENSE
         dst: /usr/share/doc/fortix/copyright

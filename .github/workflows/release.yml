@@ -46,7 +46,8 @@ jobs:
         run: |
           for package in dist/*.deb; do
             test "$(dpkg-deb -f "$package" Depends)" = iproute2
-            test "$(dpkg-deb -f "$package" Recommends)" = 'openfortivpn, ppp'
+            test "$(dpkg-deb -f "$package" Suggests)" = 'openfortivpn, ppp'
+            ! dpkg-deb -f "$package" Recommends >/dev/null 2>&1
             test "$(dpkg-deb -f "$package" Maintainer)" = 'Mert Dede <doganmertdede@gmail.com>'
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
