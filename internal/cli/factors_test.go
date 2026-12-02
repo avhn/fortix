@@ -90,7 +90,7 @@ func TestCLISequentialFactorPrompts(t *testing.T) {
 // TestCLIQueuedUpGenerations verifies ownership is established only by the intended successor.
 // Old and foreign challenges, queue cancellation, and cleanup failure never trigger a mutation.
 func TestCLIQueuedUpGenerations(t *testing.T) {
-	stopping := protocol.Event{Type: "state", Profile: "work", Attempt: 4, State: "stopping", Wanted: true, Initiated: true}
+	stopping := protocol.Event{Type: "state", Profile: "work", Attempt: 4, State: "stopping", Wanted: true}
 	started := protocol.Event{Type: "state", Profile: "work", Attempt: 5, State: "starting", Wanted: true, Initiated: true}
 	old := protocol.Event{Type: "challenge", Profile: "work", Attempt: 4, Kind: "code", ChallengeID: "old"}
 	next := protocol.Event{Type: "challenge", Profile: "work", Attempt: 5, Kind: "code", ChallengeID: "next"}
@@ -110,7 +110,7 @@ func TestCLIQueuedUpGenerations(t *testing.T) {
 		wantDiagnostic string
 	}{
 		{name: "matching start", events: []protocol.Event{stopping, oldStart, old, next, started, next}, wantSuccess: true},
-		{name: "stopped after preflight", before: statusEntry{Attempt: 4, State: "connected"}, events: []protocol.Event{old, started, next}, wantSuccess: true},
+		{name: "stopped after preflight", before: statusEntry{Attempt: 4, State: "connected"}, events: []protocol.Event{cancelled, old, stopping, started, next}, wantSuccess: true},
 		{name: "authoritative successor", after: statusEntry{Attempt: 5, State: "waiting_code", Wanted: true, Initiated: true}, events: []protocol.Event{old, next}, wantSuccess: true},
 		{name: "foreign successor", events: []protocol.Event{stopping, foreign, next}, wantDiagnostic: "queued start was superseded"},
 		{name: "foreign snapshot", after: statusEntry{Attempt: 5, State: "waiting_code", Wanted: true}, events: []protocol.Event{next}, wantDiagnostic: "queued start did not proceed"},
@@ -124,7 +124,7 @@ func TestCLIQueuedUpGenerations(t *testing.T) {
 				case "subscribe":
 					return nil, nil, nil
 				case "status":
-					s := statusEntry{Attempt: 4, State: "stopping", Wanted: up, Initiated: up}
+					s := statusEntry{Attempt: 4, State: "stopping", Wanted: up}
 					if !up && tc.before.State != "" {
 						s = tc.before
 					} else if up && tc.after.State != "" {

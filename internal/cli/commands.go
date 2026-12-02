@@ -657,9 +657,10 @@ const (
 // pendingUp tracks an observed generation or a reservation waiting for its successor.
 // Only an initiated state or snapshot can establish ownership for private responses.
 type pendingUp struct {
-	attempt uint64
-	queue   upQueue
-	owned   bool
+	attempt       uint64
+	queue         upQueue
+	owned         bool
+	sawWantedStop bool
 }
 
 // terminalState reports whether a visible outcome completes a connection wait.
@@ -700,7 +701,12 @@ func (p *pendingUp) follow(e protocol.Event) (bool, error) {
 		}
 	}
 	if p.queue != notQueued {
-		if (e.Initiated || e.State == "failed" || e.State == "disconnected") && queueStopped(e.State, e.Detail, e.Wanted) {
+		// The subscription can still contain the predecessor's original Down event.
+		// On this stream, only a wanted stop followed by an unwanted stop cancels a queue.
+		if e.State == "stopping" && e.Wanted {
+			p.sawWantedStop = true
+		}
+		if (e.Initiated || p.sawWantedStop || e.State == "failed" || e.State == "disconnected") && queueStopped(e.State, e.Detail, e.Wanted) {
 			return false, fmt.Errorf("queued start did not proceed (%s %q)", e.State, e.Detail)
 		}
 		return e.Initiated, nil
@@ -714,20 +720,24 @@ func (p *pendingUp) applySnapshot(s statusEntry) error {
 	if p.queue == confirmedQueue {
 		if s.Attempt == p.attempt+1 && s.Initiated {
 			*p = pendingUp{attempt: s.Attempt, owned: true}
-		} else if s.Attempt != p.attempt || !s.Initiated || queueStopped(s.State, s.Detail, s.Wanted) {
+		} else if s.Attempt != p.attempt || queueStopped(s.State, s.Detail, s.Wanted) {
 			return fmt.Errorf("queued start did not proceed (%s %q)", s.State, s.Detail)
 		}
-	} else if s.Attempt == p.attempt && s.Initiated {
+	} else if s.Attempt == p.attempt {
 		switch s.State {
 		case "stopping":
-			p.queue = possiblyQueued
 			if queueStopped(s.State, s.Detail, s.Wanted) {
 				return fmt.Errorf("start stopped (%s %q)", s.State, s.Detail)
+			}
+			// The predecessor can be owned by another connection; the successor must be ours.
+			p.queue = confirmedQueue
+			if s.Initiated {
+				p.queue = possiblyQueued
 			}
 		case "waiting_trust":
 			// Wait for the ordered starting event before accepting the certificate.
 		default:
-			p.owned = true
+			p.owned = s.Initiated
 		}
 	}
 	return nil
