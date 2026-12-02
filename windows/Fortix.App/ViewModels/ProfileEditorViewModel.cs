@@ -335,6 +335,25 @@ public sealed class ProfileEditorViewModel : ObservableObject
     /// <summary>Gets the Windows helper's refusal for this backend, or null.</summary>
     public string? WindowsNote { get; private set; }
 
+    /// <summary>Gets whether an existing legacy profile offers a confirmed backend switch.</summary>
+    public bool OffersNativeSwitch => EditingExisting && baseProfile.Backend == "openfortivpn";
+
+    /// <summary>Saves the confirmed backend switch without saving or replacing any other edits.</summary>
+    /// <param name="model">The coordinator that saves the stored profile.</param>
+    /// <param name="confirm">Asks for confirmation using the stored profile's display name.</param>
+    /// <returns>True when the backend was saved.</returns>
+    public async Task<bool> SwitchToNativeAsync(AppViewModel model, Func<string, bool> confirm)
+    {
+        if (!OffersNativeSwitch || !await model.SwitchToNativeAsync(Id, confirm))
+        {
+            return false;
+        }
+        baseProfile.Backend = "native";
+        Backend = "native";
+        OnPropertyChanged(nameof(OffersNativeSwitch));
+        return true;
+    }
+
     /// <summary>Gets the warning when a merge changes the gateway, or null.</summary>
     public string? GatewayChangeWarning { get; private set; }
 

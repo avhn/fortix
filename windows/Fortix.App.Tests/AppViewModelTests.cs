@@ -33,7 +33,7 @@ public sealed class AppViewModelTests
     /// <param name="helper">The scripted helper.</param>
     /// <param name="credentials">The credential store.</param>
     /// <returns>The coordinator.</returns>
-    private static async Task<AppViewModel> Connected(ScriptedHelper helper, MemoryCredentials? credentials = null)
+    internal static async Task<AppViewModel> Connected(ScriptedHelper helper, MemoryCredentials? credentials = null)
     {
         var model = new AppViewModel(helper.Connector(), credentials ?? new MemoryCredentials()) { StopTimeout = TimeSpan.FromSeconds(5) };
         await model.ConnectHelperAsync();
@@ -58,6 +58,15 @@ public sealed class AppViewModelTests
     /// <returns>The event.</returns>
     private static HelperEvent Password(ulong attempt = 1) =>
         new() { Type = "challenge", Profile = "work", Attempt = attempt, ChallengeId = "c1", Kind = "password", Prompt = "Password" };
+
+    /// <summary>
+    /// A code challenge within the same work attempt as the password.
+    /// </summary>
+    /// <param name="id">The helper's challenge identifier.</param>
+    /// <param name="prompt">The helper's prompt text.</param>
+    /// <returns>The event.</returns>
+    private static HelperEvent Code(string id, string prompt = "Enter your second-factor code") =>
+        new() { Type = "challenge", Profile = "work", Attempt = 1, ChallengeId = id, Kind = "code", Prompt = prompt };
 
     /// <summary>
     /// Connecting subscribes with logs, loads states and profiles, and builds rows.
@@ -195,6 +204,83 @@ public sealed class AppViewModelTests
         Assert.True(model.CurrentPrompt!.IsPassword);
         Assert.True(model.IsCurrent(model.CurrentPrompt));
         Assert.Equal(AggregateStatus.Attention, model.Aggregate);
+    }
+
+    /// <summary>
+    /// Code challenges rotate their identity within an attempt and never touch saved passwords.
+    /// </summary>
+    [Fact]
+    public async Task SequentialCodesNeverUseCredentialManager()
+    {
+        var helper = new ScriptedHelper();
+        var profile = Sample();
+        profile.Mfa.Mode = "prompt";
+        helper.Add(profile);
+        var credentials = new MemoryCredentials();
+        credentials.Entries[CredentialTarget.For(profile).Target] = "synthetic-password";
+        var model = await Connected(helper, credentials);
+        await model.ReceiveAsync(State(SessionPhases.WaitingCode));
+        await model.ReceiveAsync(Code("code-1"));
+        var first = Assert.IsType<PendingPrompt>(model.CurrentPrompt);
+        Assert.Empty(helper.Sent("answer"));
+        Assert.True(await model.SubmitAnswerAsync(first, "123456", remember: true));
+        Assert.Null(model.CurrentPrompt);
+
+        await model.ReceiveAsync(State(SessionPhases.Authenticating));
+        await model.ReceiveAsync(State(SessionPhases.WaitingCode));
+        await model.ReceiveAsync(Code("code-2", "Code rejected. Enter a new second-factor code"));
+        var second = Assert.IsType<PendingPrompt>(model.CurrentPrompt);
+        Assert.Equal(first.Event.Attempt, second.Event.Attempt);
+        Assert.NotEqual(first.Id, second.Id);
+        Assert.False(model.IsCurrent(first));
+        Assert.True(model.IsCurrent(second));
+        Assert.True(await model.SubmitAnswerAsync(second, "654321", remember: true));
+        await model.ReceiveAsync(State(SessionPhases.Connected));
+        Assert.Null(model.CurrentPrompt);
+        Assert.Equal(new[] { "code-1", "code-2" }, helper.Sent("answer").Select(answer => (string?)answer["challenge_id"]));
+        Assert.Equal(0, credentials.Reads);
+        Assert.Equal(0, credentials.Writes);
+        Assert.Equal("synthetic-password", Assert.Single(credentials.Entries).Value);
+    }
+
+    /// <summary>
+    /// An invalid code can be re-entered on the same prompt and does not discard a remembered password.
+    /// </summary>
+    [Fact]
+    public async Task InvalidCodeKeepsPrompt()
+    {
+        const string validation = "enter 1 to 64 visible ASCII characters";
+        var helper = new ScriptedHelper();
+        var profile = Sample();
+        profile.Mfa.Mode = "prompt";
+        helper.Add(profile);
+        var credentials = new MemoryCredentials();
+        var model = await Connected(helper, credentials);
+        await model.ReceiveAsync(State(SessionPhases.WaitingPassword));
+        await model.ReceiveAsync(Password());
+        Assert.True(await model.SubmitAnswerAsync(model.CurrentPrompt!, "typed-password", remember: true));
+        await model.ReceiveAsync(State(SessionPhases.WaitingCode));
+        await model.ReceiveAsync(Code("code-1"));
+        var prompt = Assert.IsType<PendingPrompt>(model.CurrentPrompt);
+        helper.Failure = ("answer", HelperErrorCodes.Invalid, validation);
+        Assert.False(await model.SubmitAnswerAsync(prompt, "invalid code", remember: false));
+        Assert.Same(prompt, model.CurrentPrompt);
+        Assert.True(model.IsCurrent(prompt));
+        Assert.False(model.Busy);
+        Assert.Equal(validation, prompt.ValidationMessage);
+        Assert.Null(model.Message);
+        Assert.Empty(helper.Sent("cancel"));
+        Assert.Empty(helper.Sent("down"));
+        Assert.Equal(0, credentials.Writes);
+
+        helper.Failure = null;
+        Assert.True(await model.SubmitAnswerAsync(prompt, "123456", remember: false));
+        Assert.Null(prompt.ValidationMessage);
+        Assert.Null(model.CurrentPrompt);
+        await model.ReceiveAsync(State(SessionPhases.Connected));
+        Assert.Equal(new[] { "c1", "code-1", "code-1" }, helper.Sent("answer").Select(answer => (string?)answer["challenge_id"]));
+        Assert.Equal(1, credentials.Writes);
+        Assert.Equal("typed-password", Assert.Single(credentials.Entries).Value);
     }
 
     /// <summary>
@@ -396,9 +482,58 @@ public sealed class AppViewModelTests
         var externalRow = model.Rows.Single(r => r.Id == "ofv");
         Assert.Equal(ProfileRules.WindowsOpenfortivpnUnavailable, externalRow.UnavailableReason);
         Assert.False(externalRow.CanConnect);
+        string? switchId = null;
+        var menu = TrayMenu.Build(model, () => { }, () => { }, id => switchId = id);
+        var externalMenu = menu.Single(item => item.Text == "Work ofv: disconnected");
+        var action = externalMenu.Children!.Single(item => item.Text == "Switch to native...");
+        Assert.True(action.Enabled);
+        action.Action!();
+        Assert.Equal(externalRow.Id, switchId);
+        Assert.Empty(helper.Sent("profile.put"));
         await model.ConnectAllAsync();
         var requested = helper.Sent("up").Select(request => (string?)request["profile"]);
         Assert.Equal(new[] { "mfa", "work" }, requested.OrderBy(id => id, StringComparer.Ordinal));
+    }
+
+    /// <summary>
+    /// Connecting or connected profiles cannot offer a confirmation or save a backend switch.
+    /// </summary>
+    /// <param name="phase">The active state.</param>
+    [Theory]
+    [InlineData(SessionPhases.Authenticating)]
+    [InlineData(SessionPhases.Connected)]
+    public async Task ActiveProfileCannotSwitchToNative(string phase)
+    {
+        var helper = new ScriptedHelper();
+        var profile = Sample();
+        profile.Backend = "openfortivpn";
+        helper.Add(profile);
+        var model = await Connected(helper);
+        await model.ReceiveAsync(State(phase));
+        var row = Assert.Single(model.Rows);
+        Assert.True(row.OffersNativeSwitch);
+        Assert.False(row.CanSwitchToNative);
+        Assert.False(await model.SwitchToNativeAsync(row.Id, _ => throw new InvalidOperationException("unexpected confirmation")));
+        Assert.Empty(helper.Sent("profile.put"));
+    }
+
+    /// <summary>
+    /// A push wait in the same authentication phase shows its distinct detail in the list and tray.
+    /// </summary>
+    [Fact]
+    public async Task PushApprovalDetailRemainsVisible()
+    {
+        const string detail = "waiting for push approval";
+        var helper = new ScriptedHelper();
+        var profile = Sample();
+        profile.Mfa.Mode = "push";
+        helper.Add(profile);
+        var model = await Connected(helper);
+        await model.ReceiveAsync(State(SessionPhases.Authenticating, detail: "authenticating"));
+        await model.ReceiveAsync(State(SessionPhases.Authenticating, detail: detail));
+        Assert.Equal(detail, Assert.Single(model.Rows).Detail);
+        var items = TrayMenu.Build(model, () => { }, () => { }, _ => { });
+        Assert.Contains(items, item => item.Text == "    " + detail && !item.Enabled);
     }
 
     /// <summary>
@@ -464,7 +599,7 @@ public sealed class AppViewModelTests
         helper.SetSession("work", SessionPhases.Failed, 2, detail: "the gateway refused the connection because the account is locked out for now");
         var model = await Connected(helper);
         var opened = 0;
-        var items = TrayMenu.Build(model, () => opened++, () => { });
+        var items = TrayMenu.Build(model, () => opened++, () => { }, _ => { });
         Assert.Equal("Needs attention", items[0].Text);
         var profile = items.Single(i => i.Text == "Work work: failed");
         Assert.Equal(["Connect", "Disconnect"], profile.Children!.Select(c => c.Text));

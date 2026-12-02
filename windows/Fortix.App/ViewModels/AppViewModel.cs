@@ -462,6 +462,50 @@ public sealed class AppViewModel : ObservableObject
     }
 
     /// <summary>
+    /// Reports whether a stored legacy profile can be switched to native now.
+    /// </summary>
+    /// <param name="id">The profile identifier.</param>
+    /// <returns>True when the profile is idle and the helper is available.</returns>
+    public bool CanSwitchToNative(string id) => Rows.Any(row => row.Id == id && row.CanSwitchToNative);
+
+    /// <summary>
+    /// Saves only the backend of an idle legacy profile after an explicit confirmation.
+    /// </summary>
+    /// <param name="id">The profile identifier.</param>
+    /// <param name="confirm">Asks for confirmation using the profile's display name.</param>
+    /// <returns>True when the helper stored the replacement.</returns>
+    public async Task<bool> SwitchToNativeAsync(string id, Func<string, bool> confirm)
+    {
+        ArgumentNullException.ThrowIfNull(confirm);
+        var row = Rows.FirstOrDefault(row => row.Id == id && row.CanSwitchToNative);
+        if (row is null || !confirm(row.Name))
+        {
+            return false;
+        }
+        // Events can still arrive while the confirmation dialog is open.
+        if (!CanSwitchToNative(id))
+        {
+            Message = "This profile is no longer available to switch.";
+            return false;
+        }
+        var switched = false;
+        await PerformAsync(async () =>
+        {
+            // Use the helper's current profile, not the editor's unsaved fields or a stale row.
+            var stored = await Bounded((c, t) => c.ProfileGetAsync(id, t));
+            if (ProfileRules.NativeReplacement(stored) is not { } replacement)
+            {
+                Message = "This profile no longer uses openfortivpn.";
+                return;
+            }
+            // The helper rejects the write if the profile has become active.
+            await SaveAsync(replacement, existing: true);
+            switched = true;
+        });
+        return switched;
+    }
+
+    /// <summary>
     /// Deletes an idle profile; the helper refuses active ones.
     /// </summary>
     /// <param name="id">The profile identifier.</param>
@@ -507,11 +551,8 @@ public sealed class AppViewModel : ObservableObject
         {
             throw new StalePromptException();
         }
-        var profile = await Bounded((c, t) => c.ProfileGetAsync(prompt.Event.Profile, t));
-        if (!IsCurrent(prompt))
-        {
-            throw new StalePromptException();
-        }
+        var id = prompt.Event.Profile;
+        SavedPassword? candidate = null;
         string? notice = null;
         if (remember && prompt.IsPassword)
         {
@@ -521,7 +562,13 @@ public sealed class AppViewModel : ObservableObject
             }
             else
             {
-                candidates[profile.Id] = new SavedPassword(prompt.Event.Attempt, CredentialTarget.For(profile), secret);
+                var profile = await Bounded((c, t) => c.ProfileGetAsync(id, t));
+                if (!IsCurrent(prompt))
+                {
+                    throw new StalePromptException();
+                }
+                candidate = new SavedPassword(prompt.Event.Attempt, CredentialTarget.For(profile), secret);
+                candidates[id] = candidate;
             }
         }
         try
@@ -530,7 +577,11 @@ public sealed class AppViewModel : ObservableObject
         }
         catch
         {
-            candidates.Remove(profile.Id);
+            // A refused code must not discard the account password from an earlier prompt.
+            if (candidate is not null && ReferenceEquals(candidates.GetValueOrDefault(id), candidate))
+            {
+                candidates.Remove(id);
+            }
             throw;
         }
         prompts.RemoveAll(p => p.Id == prompt.Id);
@@ -539,6 +590,36 @@ public sealed class AppViewModel : ObservableObject
         {
             Message = notice;
         }
+    }
+
+    /// <summary>
+    /// Submits a dialog answer, keeping invalid code feedback on the same prompt.
+    /// </summary>
+    /// <param name="prompt">The prompt.</param>
+    /// <param name="secret">The typed answer.</param>
+    /// <param name="remember">Whether to save a password after connecting.</param>
+    /// <returns>True only when the helper accepted the answer.</returns>
+    public async Task<bool> SubmitAnswerAsync(PendingPrompt prompt, string secret, bool remember)
+    {
+        ArgumentNullException.ThrowIfNull(prompt);
+        var accepted = false;
+        await PerformAsync(async () =>
+        {
+            prompt.ValidationMessage = null;
+            try
+            {
+                await AnswerAsync(prompt, secret, remember);
+                accepted = true;
+            }
+            catch (HelperOperationException error) when (prompt.Event.Kind == "code" && error.Code == HelperErrorCodes.Invalid)
+            {
+                if (IsCurrent(prompt))
+                {
+                    prompt.ValidationMessage = error.Detail;
+                }
+            }
+        });
+        return accepted;
     }
 
     /// <summary>

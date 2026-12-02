@@ -107,6 +107,42 @@ public sealed class ProfileVectorTests
     }
 
     /// <summary>
+    /// Switching the explicit legacy backend preserves settings and never changes the original.
+    /// </summary>
+    [Fact]
+    public void NativeReplacementPreservesProfile()
+    {
+        var profile = ProfileCodec.Decode("""
+            {"schema_version":1,"id":"work","name":"Office","backend":"openfortivpn",
+             "gateway":{"host":"vpn.example.com","port":10443},"realm":"partners","username":"jane.doe",
+             "trusted_cert":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+             "mfa":{"mode":"totp","digits":8,"period":60,"algorithm":"SHA256"},
+             "routes":{"mode":"custom","include":["192.0.2.0/24"],"preserve_lan":false},
+             "dns":{"mode":"split","domains":["corp.example.com"]}}
+            """u8);
+        var original = ProfileCodec.Encode(profile);
+        var expected = ProfileCodec.Decode(original);
+        expected.Backend = "native";
+        var replacement = Assert.IsType<Profile>(ProfileRules.NativeReplacement(profile));
+        Assert.Equal(ProfileCodec.Encode(expected), ProfileCodec.Encode(replacement));
+        Assert.Empty(ProfileRules.Problems(replacement));
+        replacement.Routes.Include!.Clear();
+        replacement.Dns.Domains!.Clear();
+        Assert.Equal(original, ProfileCodec.Encode(profile));
+    }
+
+    /// <summary>
+    /// An omitted or already native backend is not eligible for a switch.
+    /// </summary>
+    /// <param name="backend">The backend as stored.</param>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("native")]
+    public void NativeReplacementRequiresExplicitLegacyBackend(string? backend) =>
+        Assert.Null(ProfileRules.NativeReplacement(new Profile { Backend = backend }));
+
+    /// <summary>
     /// Problems leaves the profile untouched while Validate stores a normalized valid pin.
     /// </summary>
     [Fact]

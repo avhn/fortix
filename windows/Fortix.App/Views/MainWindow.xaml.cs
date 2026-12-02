@@ -76,6 +76,33 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
+    /// Offers to switch the clicked row's stored backend to native.
+    /// </summary>
+    /// <param name="sender">The button.</param>
+    /// <param name="e">The click.</param>
+    private void SwitchProfileBackend(object sender, RoutedEventArgs e)
+    {
+        if (((FrameworkElement)sender).DataContext is ProfileRowViewModel row)
+        {
+            SwitchToNative(row.Id);
+        }
+    }
+
+    /// <summary>Offers the same confirmed switch from the profile list or notification-area menu.</summary>
+    /// <param name="id">The profile identifier.</param>
+    internal void SwitchToNative(string id) => _ = Model.SwitchToNativeAsync(id, name => ConfirmNativeSwitch(this, name));
+
+    /// <summary>Asks before saving a backend change for just one profile.</summary>
+    /// <param name="owner">The window showing the profile.</param>
+    /// <param name="name">The profile's display name.</param>
+    /// <returns>True only when the user confirms.</returns>
+    internal static bool ConfirmNativeSwitch(Window owner, string name) =>
+        MessageBox.Show(owner,
+            $"Switch {name} to native? The native backend supports passwords and FortiToken push or codes. " +
+            "This immediately saves only the backend change for this profile. Cancel keeps the current backend.",
+            "Switch to native", MessageBoxButton.OKCancel, MessageBoxImage.Question, MessageBoxResult.Cancel) == MessageBoxResult.OK;
+
+    /// <summary>
     /// Deletes the clicked row's profile after an explicit confirmation.
     /// </summary>
     /// <param name="sender">The button.</param>

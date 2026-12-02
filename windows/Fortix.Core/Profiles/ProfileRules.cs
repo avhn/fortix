@@ -195,6 +195,23 @@ public static class ProfileRules
     }
 
     /// <summary>
+    /// Copies an explicit openfortivpn profile with only its backend changed to native.
+    /// </summary>
+    /// <param name="profile">The stored profile, which is not changed.</param>
+    /// <returns>The replacement to save after confirmation, or null for any other backend.</returns>
+    public static Profile? NativeReplacement(Profile profile)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        if (profile.Backend != "openfortivpn")
+        {
+            return null;
+        }
+        var replacement = profile.Clone();
+        replacement.Backend = "native";
+        return replacement;
+    }
+
+    /// <summary>
     /// Lowercases a domain and strips one leading wildcard label; multiple wildcards stay invalid.
     /// </summary>
     /// <param name="domain">The domain as entered or imported.</param>

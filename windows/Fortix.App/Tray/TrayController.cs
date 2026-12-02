@@ -42,12 +42,13 @@ internal sealed class TrayController : IDisposable
     /// <param name="settings">The preferences.</param>
     /// <param name="open">Opens the management window.</param>
     /// <param name="quit">Quits the app.</param>
-    public TrayController(AppViewModel model, SettingsViewModel settings, Action open, Action quit)
+    /// <param name="switchToNative">Opens the backend confirmation for one profile.</param>
+    public TrayController(AppViewModel model, SettingsViewModel settings, Action open, Action quit, Action<string> switchToNative)
     {
         this.model = model;
         this.settings = settings;
         lightTaskbar = ThemeReader.Read().TaskbarLight;
-        icon.MenuBuilder = () => TrayMenu.Build(model, open, quit);
+        icon.MenuBuilder = () => TrayMenu.Build(model, open, quit, switchToNative);
         icon.Activated += (_, _) => open();
         icon.ThemeChanged += (_, _) =>
         {

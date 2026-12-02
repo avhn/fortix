@@ -27,8 +27,9 @@ public static class TrayMenu
     /// <param name="model">The coordinator.</param>
     /// <param name="open">Opens the management window.</param>
     /// <param name="quit">Quits the app, leaving tunnels running.</param>
+    /// <param name="switchToNative">Opens the backend confirmation for one profile.</param>
     /// <returns>The entries in display order.</returns>
-    public static IReadOnlyList<TrayMenuItem> Build(AppViewModel model, Action open, Action quit)
+    public static IReadOnlyList<TrayMenuItem> Build(AppViewModel model, Action open, Action quit, Action<string> switchToNative)
     {
         ArgumentNullException.ThrowIfNull(model);
         var idle = model.Reachable && !model.Busy;
@@ -38,20 +39,23 @@ public static class TrayMenu
             items.AddRange(Wrap(message).Select(line => new TrayMenuItem(line, Enabled: false)));
         }
         items.Add(TrayMenuItem.Separator);
-        foreach (var profile in model.Profiles)
+        foreach (var row in model.Rows)
         {
-            var id = profile.Id;
+            var id = row.Id;
             var state = model.States.GetValueOrDefault(id);
-            var unavailable = ProfileText.WindowsUnavailableReason(profile);
+            var actions = new List<TrayMenuItem>();
+            if (row.OffersNativeSwitch)
+            {
+                actions.Add(new("Switch to native...", row.CanSwitchToNative, () => switchToNative(id)));
+            }
+            actions.Add(new("Connect", row.CanConnect, () => model.Perform(() => model.ConnectAsync(id))));
+            actions.Add(new("Disconnect", idle, () => model.Perform(() => model.DisconnectAsync(id))));
             items.Add(new TrayMenuItem(
-                $"{profile.Name}: {(model.Reachable ? ProfileText.Phase(state?.State ?? "") : "status unavailable")}",
-                Children:
-                [
-                    new("Connect", idle && state?.Wanted != true && unavailable is null, () => model.Perform(() => model.ConnectAsync(id))),
-                    new("Disconnect", idle, () => model.Perform(() => model.DisconnectAsync(id))),
-                ]));
-            // A failure reason sits under its profile, so a refusal explains itself.
-            var reason = unavailable ?? (state is { State: "failed" or "backoff", Detail.Length: > 0 } ? state.Detail : null);
+                $"{row.Name}: {(model.Reachable ? ProfileText.Phase(state?.State ?? "") : "status unavailable")}", Children: actions));
+            // Show failures and the push wait beneath the profile that reported them.
+            var showDetail = state is { State: "failed" or "backoff", Detail.Length: > 0 }
+                or { State: "authenticating", Detail: "waiting for push approval" };
+            var reason = row.UnavailableReason ?? (showDetail ? state?.Detail : null);
             if (reason is not null)
             {
                 items.AddRange(Wrap(reason).Select(line => new TrayMenuItem("    " + line, Enabled: false)));

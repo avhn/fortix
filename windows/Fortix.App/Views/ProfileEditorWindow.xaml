@@ -91,7 +91,12 @@
         <TextBlock Text="{Binding Editor.UsernameNote}" Style="{StaticResource Warning}" Visibility="{Binding Editor.UsernameNote, Converter={StaticResource VisibleWhenText}}" />
         <Label Content="_Backend" Target="{Binding ElementName=BackendBox}" />
         <ComboBox x:Name="BackendBox" ItemsSource="{x:Static vm:ProfileEditorViewModel.Backends}" DisplayMemberPath="Label" SelectedValuePath="Value"
-                  SelectedValue="{Binding Editor.Backend}" />
+                  SelectedValue="{Binding Editor.Backend}" IsEnabled="{Binding Editor.OffersNativeSwitch, Converter={StaticResource Not}}" />
+        <TextBlock Text="{Binding Editor.WindowsNote}" Style="{StaticResource Warning}" Visibility="{Binding Editor.WindowsNote, Converter={StaticResource VisibleWhenText}}"
+                   AutomationProperties.LiveSetting="Polite" />
+        <Button Content="Switch to nati_ve..." Command="{Binding SwitchToNativeCommand}" IsEnabled="{Binding Gate.Idle}"
+                FontWeight="SemiBold" HorizontalAlignment="Left" Padding="10,4" Margin="0,4,0,4"
+                Visibility="{Binding Editor.OffersNativeSwitch, Converter={StaticResource Visible}}" />
         <Label Content="Second _factor" Target="{Binding ElementName=MfaBox}" />
         <ComboBox x:Name="MfaBox" ItemsSource="{x:Static vm:ProfileEditorViewModel.MfaModes}" DisplayMemberPath="Label" SelectedValuePath="Value"
                   SelectedValue="{Binding Editor.MfaMode}" />
@@ -104,8 +109,6 @@
           <ComboBox x:Name="AlgorithmBox" ItemsSource="{x:Static vm:ProfileEditorViewModel.Algorithms}" DisplayMemberPath="Label" SelectedValuePath="Value"
                     SelectedValue="{Binding Editor.TotpAlgorithm}" />
         </StackPanel>
-        <TextBlock Text="{Binding Editor.WindowsNote}" Style="{StaticResource Warning}" Visibility="{Binding Editor.WindowsNote, Converter={StaticResource VisibleWhenText}}"
-                   AutomationProperties.LiveSetting="Polite" />
 
         <TextBlock Text="Routes" Style="{StaticResource Heading}" />
         <Label Content="Rou_ting" Target="{Binding ElementName=RoutesBox}" />

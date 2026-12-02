@@ -72,8 +72,11 @@ public partial class SignInWindow : Window
     /// </summary>
     public void CloseQuietly()
     {
-        settled = true;
-        Close();
+        if (!settled)
+        {
+            settled = true;
+            Close();
+        }
     }
 
     /// <summary>
@@ -93,6 +96,7 @@ public partial class SignInWindow : Window
             Dismiss();
             return;
         }
+        settled = true;
         Secret.Clear();
         model.PropertyChanged -= OnModelChanged;
     }
@@ -139,11 +143,8 @@ public partial class SignInWindow : Window
     {
         Confirm.IsEnabled = !model.Busy && !dismissing && model.IsCurrent(Prompt) && (Prompt.IsCertificate ? Verified.IsChecked == true : Secret.SecurePassword.Length > 0);
         CancelButton.IsEnabled = !model.Busy && !dismissing;
-        if (model.Message is { Length: > 0 } message)
-        {
-            Problem.Text = message;
-            Problem.Visibility = Visibility.Visible;
-        }
+        Problem.Text = model.Message ?? Prompt.ValidationMessage ?? "";
+        Problem.Visibility = Problem.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     /// <summary>
@@ -183,11 +184,15 @@ public partial class SignInWindow : Window
         {
             var secret = Secret.Password;
             Secret.Clear();
-            ok = await model.PerformAsync(() => model.AnswerAsync(Prompt, secret, Remember.IsChecked == true));
+            ok = await model.SubmitAnswerAsync(Prompt, secret, Prompt.IsPassword && Remember.IsChecked == true);
         }
         if (ok)
         {
             CloseQuietly();
+        }
+        else if (!Prompt.IsCertificate && model.IsCurrent(Prompt))
+        {
+            Secret.Focus();
         }
     }
 

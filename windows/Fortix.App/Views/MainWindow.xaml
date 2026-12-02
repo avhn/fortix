@@ -78,8 +78,13 @@
                     <TextBlock Text="{Binding Name}" FontWeight="SemiBold" FontSize="14" />
                   </DockPanel>
                   <TextBlock Text="{Binding Endpoint}" Style="{StaticResource Note}" />
-                  <TextBlock Text="{Binding Detail}" Style="{StaticResource Note}" Visibility="{Binding Detail, Converter={StaticResource VisibleWhenText}}" />
+                  <TextBlock Text="{Binding Detail}" Style="{StaticResource Note}" Visibility="{Binding Detail, Converter={StaticResource VisibleWhenText}}"
+                             AutomationProperties.LiveSetting="Polite" />
                   <TextBlock Text="{Binding UnavailableReason}" Style="{StaticResource Warning}" Visibility="{Binding UnavailableReason, Converter={StaticResource VisibleWhenText}}" />
+                  <Button Content="Switch to native..." Click="SwitchProfileBackend" IsEnabled="{Binding CanSwitchToNative}"
+                          FontWeight="SemiBold" HorizontalAlignment="Left" Padding="10,3" Margin="0,4,0,4"
+                          Visibility="{Binding OffersNativeSwitch, Converter={StaticResource Visible}}"
+                          AutomationProperties.Name="{Binding Name, StringFormat='Switch {0} to native'}" />
                   <TextBlock Text="Network cleanup pending. Disconnect has not completed." Style="{StaticResource Warning}"
                              Visibility="{Binding CleanupPending, Converter={StaticResource Visible}}" />
                   <WrapPanel Margin="0,4,0,0">

@@ -39,6 +39,9 @@ public sealed class PendingPrompt
 
     /// <summary>Gets whether this asks for the account password, the only answer that may be saved.</summary>
     public bool IsPassword => !IsCertificate && Event.Kind == "password";
+
+    /// <summary>Gets or sets the helper's validation message for this code challenge only.</summary>
+    public string? ValidationMessage { get; internal set; }
 }
 
 /// <summary>

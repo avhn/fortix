@@ -96,8 +96,20 @@ public sealed class ProfileRowViewModel : ObservableObject
     public bool CanEdit
     {
         get => canEdit;
-        private set => Set(ref canEdit, value);
+        private set
+        {
+            if (Set(ref canEdit, value))
+            {
+                OnPropertyChanged(nameof(CanSwitchToNative));
+            }
+        }
     }
+
+    /// <summary>Gets whether this stored profile has an explicit legacy backend.</summary>
+    public bool OffersNativeSwitch => Profile.Backend == "openfortivpn";
+
+    /// <summary>Gets whether the legacy profile is idle and can be switched now.</summary>
+    public bool CanSwitchToNative => OffersNativeSwitch && CanEdit;
 
     /// <summary>Gets the connect action.</summary>
     public RelayCommand ConnectCommand { get; }
