@@ -1,0 +1,558 @@
+package native
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// authAttempt owns the current transport and any accepted session until handoff.
+type authAttempt struct {
+	client                            *Client
+	wire                              *wireHTTP
+	peerAddr, cookie, username, realm string
+	next                              *continuation
+	closing, allocating, pushed       bool
+	codes                             int
+}
+
+// beginAuth consumes the password and acquires a session without allocating a tunnel.
+func (c *Client) beginAuth(ctx context.Context, credentials Credentials) (*authAttempt, error) {
+	if credentials.Username == "" || len(credentials.Username) > 256 || len(credentials.Password) == 0 || len(credentials.Password) > 4096 || len(credentials.Realm) > 256 {
+		clear(credentials.Password)
+		return nil, errors.New("invalid native login credentials")
+	}
+	form, err := encodeForm(formField{"username", []byte(credentials.Username)}, formField{"credential", credentials.Password}, formField{"realm", []byte(credentials.Realm)}, formField{"ajax", []byte("1")})
+	clear(credentials.Password)
+	if err != nil {
+		return nil, err
+	}
+	first, err := c.connect(ctx)
+	if err != nil {
+		clear(form)
+		return nil, err
+	}
+	a := &authAttempt{client: c, username: credentials.Username, realm: credentials.Realm, peerAddr: first.RemoteAddr().String(), wire: &wireHTTP{conn: first, reader: bufio.NewReaderSize(first, maxHTTPHeader), client: c}}
+	ok := false
+	defer func() {
+		if !ok {
+			a.close()
+		}
+	}()
+	response, body, err := a.wire.postLogin(ctx, form, c.timeout)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	defer clear(body)
+	if err := a.accept(ctx, passwordStage, response, body); err != nil {
+		return nil, err
+	}
+	ok = true
+	return a, nil
+}
+
+// close releases owned resources, logging out once even after caller cancellation.
+func (a *authAttempt) close() {
+	a.discardNext()
+	if a.wire != nil {
+		_ = a.wire.conn.Close()
+		a.wire = nil
+	}
+	if a.cookie != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), min(a.client.timeout, 5*time.Second))
+		defer cancel()
+		_ = a.client.logout(ctx, a.cookie, a.peerAddr)
+		a.cookie = ""
+	}
+}
+
+// allocate transfers the authenticated session only after the binary tunnel switch.
+func (a *authAttempt) allocate(ctx context.Context) (*Connection, error) {
+	if a.cookie == "" || a.allocating {
+		return nil, ErrInvalidReply
+	}
+	a.allocating = true
+	if err := a.prepare(ctx); err != nil {
+		return nil, err
+	}
+	wire, c, cookie := a.wire, a.client, a.cookie
+	// Allocation statuses vary by firmware (current releases answer /remote/index with
+	// 403), so any complete response is accepted; the configuration fetch must succeed.
+	for _, path := range []string{"/remote/index", "/remote/fortisslvpn"} {
+		if _, _, err := wire.request(ctx, path, cookie, MaxConfigBytes); err != nil {
+			return nil, err
+		}
+	}
+	// The gateway requires a new TLS connection before config, then reuses it for PPP.
+	_ = wire.conn.Close()
+	second, err := c.connectTo(ctx, a.peerAddr)
+	if err != nil {
+		return nil, err
+	}
+	wire = &wireHTTP{conn: second, reader: bufio.NewReaderSize(second, maxHTTPHeader), client: c}
+	a.wire = wire
+	xmlBody, err := wire.get(ctx, "/remote/fortisslvpn_xml", cookie)
+	if err != nil {
+		return nil, err
+	}
+	config, err := ParseConfig(bytes.NewReader(xmlBody))
+	if err != nil {
+		return nil, err
+	}
+	finish := c.deadline(ctx, second)
+	err = wire.send("/remote/sslvpn-tunnel", cookie, "sslvpn")
+	finish()
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	a.cookie = ""
+	a.wire = nil
+	return &Connection{Conn: second, Config: config, client: c, cookie: cookie, peerAddr: a.peerAddr, reader: wire.reader}, nil
+}
+
+// loginReadTimeout distinguishes a held response from an interrupted request write.
+type loginReadTimeout struct{ error }
+
+// Unwrap preserves the underlying deadline for non-push operations.
+func (e *loginReadTimeout) Unwrap() error { return e.error }
+
+// Wire errors never classify a factor failure as a bad account password.
+var (
+	ErrCodeRejected    = errors.New("second-factor code rejected")
+	ErrPushNotApproved = errors.New("push not approved; reconnect in prompt mode to enter a code")
+	ErrSessionExpired  = errors.New("second-factor session expired; reconnect")
+	ErrInvalidReply    = errors.New("invalid gateway reply")
+	ErrSignInRefused   = errors.New("gateway refused sign-in")
+)
+
+// loginStage identifies the request that produced a reply.
+type loginStage uint8
+
+const (
+	passwordStage loginStage = iota
+	pushStage
+	codeStage
+)
+
+// tokenClass distinguishes a missing field from an explicit empty challenge.
+type tokenClass uint8
+
+const (
+	tokenAbsent tokenClass = iota
+	tokenEmpty
+	tokenPush
+	tokenUnknown
+)
+
+// continuation owns only bounded fields required for one subsequent request.
+type continuation struct {
+	kind                                   tokenClass
+	reqid, polid, grp, portal, peer, magic []byte
+}
+
+// discardNext clears the consumed challenge before another result can replace it.
+func (a *authAttempt) discardNext() {
+	if n := a.next; n != nil {
+		for _, v := range [][]byte{n.reqid, n.polid, n.grp, n.portal, n.peer, n.magic} {
+			clear(v)
+		}
+		a.next = nil
+	}
+}
+
+// loginKeys are the only retained field names, in diagnostic sort order.
+var loginKeys = [...]string{"chal_msg", "challenge", "grp", "magic", "peer", "polid", "portal", "reqid", "ret", "tokeninfo"}
+
+// loginReply borrows values only while the response buffer remains live.
+type loginReply struct {
+	fields          map[string][]byte
+	status, cookies int
+	closing         bool
+	token           tokenClass
+	cookie          string
+	htmlForm        bool
+}
+
+// parseReply recognizes complete fields without decoding literal percent or plus bytes.
+func parseReply(res *http.Response, body []byte) (loginReply, error) {
+	r := loginReply{fields: make(map[string][]byte), status: res.StatusCode, closing: res.Close}
+	var err error
+	r.cookie, r.cookies, err = readCookie(res.Header)
+	if len(body) > maxLoginBody {
+		return r, ErrInvalidReply
+	}
+	r.htmlForm = res.StatusCode == 401 && bytes.Contains(bytes.ToLower(body), []byte("<form"))
+	count := 0
+	for len(body) > 0 {
+		part := body
+		if i := bytes.IndexAny(body, ",&\r\n"); i >= 0 {
+			part, body = body[:i], body[i+1:]
+		} else {
+			body = nil
+		}
+		if len(part) == 0 {
+			continue
+		}
+		name, v, has := bytes.Cut(part, []byte("="))
+		if !has {
+			for _, key := range loginKeys {
+				if bytes.Equal(name, []byte(key)) {
+					return r, ErrInvalidReply
+				}
+			}
+			if r.cookie == "" && !r.htmlForm && r.status == 200 {
+				return r, ErrInvalidReply
+			}
+			continue
+		}
+		if r.cookie == "" && !r.htmlForm && bytes.IndexFunc(part, func(c rune) bool { return c < 32 || c == 127 }) >= 0 {
+			return r, ErrInvalidReply
+		}
+		count++
+		if count > 64 {
+			return r, ErrInvalidReply
+		}
+		for _, key := range loginKeys {
+			if !bytes.Equal(name, []byte(key)) {
+				continue
+			}
+			if _, dup := r.fields[key]; dup || len(v) > 2048 || bytes.IndexFunc(v, func(c rune) bool { return c < 32 || c == 127 }) >= 0 {
+				return r, ErrInvalidReply
+			}
+			r.fields[key] = v
+			if key == "tokeninfo" {
+				switch string(v) {
+				case "":
+					r.token = tokenEmpty
+				case "ftm_push":
+					r.token = tokenPush
+				default:
+					r.token = tokenUnknown
+				}
+			}
+			break
+		}
+	}
+	return r, err
+}
+
+// readCookie separates one explicit clearing cookie from usable session credentials.
+func readCookie(headers http.Header) (string, int, error) {
+	occurrences, usable := 0, 0
+	value := ""
+	invalid := false
+	for _, line := range headers.Values("Set-Cookie") {
+		pair, attrs, _ := strings.Cut(line, ";")
+		name, v, ok := strings.Cut(strings.TrimSpace(pair), "=")
+		if strings.TrimSpace(name) != "SVPNCOOKIE" {
+			continue
+		}
+		occurrences++
+		if !ok || name != "SVPNCOOKIE" || !validCookieValue(v) || !validCookieLifetime(attrs, v == "") {
+			invalid = true
+			continue
+		}
+		if v != "" {
+			usable++
+			value = "SVPNCOOKIE=" + v
+		}
+	}
+	if invalid || occurrences > 1 {
+		return "", usable, ErrInvalidReply
+	}
+	return value, usable, nil
+}
+
+// validCookieValue admits bounded cookie-octets, leaving empty-value policy to expiry checks.
+func validCookieValue(value string) bool {
+	if len(value) > maxCookie {
+		return false
+	}
+	for i := range len(value) {
+		b := value[i]
+		if b < 0x21 || b > 0x7e || strings.ContainsRune("\";,\\", rune(b)) {
+			return false
+		}
+	}
+	return true
+}
+
+// validCookieLifetime rejects ambiguous, malformed, or contradictory expiry directives.
+func validCookieLifetime(attrs string, empty bool) bool {
+	var haveAge, haveExpires bool
+	for attr := range strings.SplitSeq(attrs, ";") {
+		key, v, _ := strings.Cut(strings.TrimSpace(attr), "=")
+		var expired bool
+		switch strings.ToLower(key) {
+		case "expires":
+			when, err := http.ParseTime(v)
+			if haveExpires || err != nil {
+				return false
+			}
+			haveExpires = true
+			expired = !when.After(time.Now())
+		case "max-age":
+			age, err := strconv.ParseUint(v, 10, 63)
+			if haveAge || err != nil || len(v) > 1 && v[0] == '0' {
+				return false
+			}
+			haveAge = true
+			expired = age == 0
+		default:
+			continue
+		}
+		if empty != expired {
+			return false
+		}
+	}
+	return !empty || haveAge || haveExpires
+}
+
+// shape formats only semantic classes and compiled field names; no raw values escape.
+func (r loginReply) shape() string {
+	ret := "missing"
+	if v, ok := r.fields["ret"]; ok {
+		switch string(v) {
+		case "0":
+			ret = "ret0"
+		case "1":
+			ret = "ret1"
+		case "2":
+			ret = "ret2"
+		case "6":
+			ret = "ret6"
+		default:
+			ret = "other"
+		}
+	}
+	names := []string{}
+	for _, k := range loginKeys {
+		if _, ok := r.fields[k]; ok && k != "chal_msg" {
+			names = append(names, k)
+		}
+	}
+	return fmt.Sprintf("status=%dxx close=%t cookies=%d ret=%s tokeninfo=%s fields=%s", r.status/100, r.closing, r.cookies, ret, [...]string{"absent", "E", "F", "X"}[r.token], strings.Join(names, ","))
+}
+
+// replyError carries only the fixed shape for later diagnostic wiring.
+type replyError struct {
+	cause error
+	shape string
+}
+
+// Error excludes shape details from user-visible failures.
+func (e *replyError) Error() string { return e.cause.Error() }
+
+// Unwrap preserves fixed error identity for the caller.
+func (e *replyError) Unwrap() error { return e.cause }
+
+// Shape exposes only the preformatted, value-free diagnostic.
+func (e *replyError) Shape() string { return e.shape }
+
+// accept owns a successful cookie before honoring concurrent cancellation.
+func (a *authAttempt) accept(ctx context.Context, stage loginStage, res *http.Response, body []byte) error {
+	r, err := parseReply(res, body)
+	if err == nil {
+		err = a.decide(stage, r)
+	}
+	if ctx.Err() != nil {
+		a.discardNext()
+		return ctx.Err()
+	}
+	var unsupported *UnsupportedMFA
+	if errors.Is(err, ErrInvalidReply) || errors.As(err, &unsupported) {
+		return &replyError{err, r.shape()}
+	}
+	return err
+}
+
+// decide selects the sole legal transition for this stage and response shape.
+func (a *authAttempt) decide(stage loginStage, r loginReply) error {
+	f := r.fields
+	ret := string(f["ret"])
+	_, hasRet := f["ret"]
+	_, named := f["challenge"]
+	if named && r.token != tokenAbsent {
+		return ErrInvalidReply
+	}
+	extra := len(f)
+	if hasRet {
+		extra--
+	}
+	a.closing = r.closing
+	if r.cookies > 0 && (extra != 0 || ret == "6") {
+		return ErrInvalidReply
+	}
+	if named || ret == "6" || r.htmlForm {
+		return &UnsupportedMFA{}
+	}
+	if r.status != 200 {
+		return ErrSignInRefused
+	}
+	if r.cookies == 1 {
+		if hasRet && ret != "1" {
+			return ErrInvalidReply
+		}
+		a.cookie = r.cookie
+		return nil
+	}
+	if r.token == tokenUnknown {
+		return &UnsupportedMFA{}
+	}
+	if ret == "0" && extra == 0 {
+		switch stage {
+		case passwordStage:
+			return ErrAuthentication
+		case pushStage:
+			return ErrPushNotApproved
+		case codeStage:
+			return ErrCodeRejected
+		}
+	}
+	if r.token != tokenPush && r.token != tokenEmpty || len(f["reqid"]) == 0 {
+		return ErrInvalidReply
+	}
+	switch stage {
+	case passwordStage:
+		if ret != "2" {
+			return ErrInvalidReply
+		}
+	case pushStage:
+		if ret != "2" && ret != "0" {
+			return ErrInvalidReply
+		}
+	case codeStage:
+		if ret != "0" {
+			return ErrInvalidReply
+		}
+	}
+	if (stage != passwordStage || r.token != tokenPush) && len(f["magic"]) == 0 {
+		return ErrInvalidReply
+	}
+	if stage == codeStage && a.codes >= 2 {
+		return ErrCodeRejected
+	}
+	a.next = &continuation{kind: r.token, reqid: bytes.Clone(f["reqid"]), magic: bytes.Clone(f["magic"]), polid: bytes.Clone(f["polid"]), grp: bytes.Clone(f["grp"]), portal: bytes.Clone(f["portal"]), peer: bytes.Clone(f["peer"])}
+	return nil
+}
+
+// prepare probes only before writing. An observed closure permits a fresh verified dial.
+func (a *authAttempt) prepare(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	w := a.wire
+	if w == nil {
+		return ErrSessionExpired
+	}
+	if w.reader.Buffered() != 0 {
+		return ErrInvalidReply
+	}
+	if !a.closing {
+		finish := ioDeadline(ctx, w.conn, min(5*time.Millisecond, a.client.timeout))
+		_, err := w.reader.Peek(1)
+		finish()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var timeout net.Error
+		switch {
+		case err == nil:
+			return ErrInvalidReply
+		case errors.As(err, &timeout) && timeout.Timeout():
+			return nil
+		case !errors.Is(err, io.EOF):
+			return ErrSessionExpired
+		}
+	}
+	_ = w.conn.Close()
+	a.wire = nil
+	conn, err := a.client.connectTo(ctx, a.peerAddr)
+	if err != nil {
+		return err
+	}
+	a.wire = &wireHTTP{conn: conn, reader: bufio.NewReaderSize(conn, maxHTTPHeader), client: a.client}
+	a.closing = false
+	return nil
+}
+
+// push submits a single authorized notification with a separately bounded human wait.
+func (a *authAttempt) push(ctx context.Context, human time.Duration) error {
+	return a.continueLogin(ctx, pushStage, nil, human)
+}
+
+// code consumes one answer without retransmitting the account password.
+func (a *authAttempt) code(ctx context.Context, owned []byte) error {
+	return a.continueLogin(ctx, codeStage, owned, a.client.timeout)
+}
+
+// continueLogin consumes the challenge even on write failure, so a request cannot replay.
+func (a *authAttempt) continueLogin(ctx context.Context, stage loginStage, owned []byte, budget time.Duration) error {
+	n := a.next
+	if n == nil {
+		clear(owned)
+		return ErrSessionExpired
+	}
+	if err := ctx.Err(); err != nil {
+		clear(owned)
+		a.discardNext()
+		return err
+	}
+	if stage == pushStage && (a.pushed || a.codes != 0 || n.kind != tokenPush || budget <= 0) || stage == codeStage && (len(n.magic) == 0 || len(owned) == 0 || len(owned) > 64 || bytes.IndexFunc(owned, func(c rune) bool { return c < 0x21 || c > 0x7e }) >= 0) {
+		clear(owned)
+		a.discardNext()
+		return ErrInvalidReply
+	}
+	fields := []formField{{"username", []byte(a.username)}, {"realm", []byte(a.realm)}, {"reqid", n.reqid}, {"polid", n.polid}, {"grp", n.grp}, {"portal", n.portal}, {"peer", n.peer}}
+	if stage == pushStage {
+		a.pushed = true
+		fields = append(fields, formField{"ftmpush", []byte("1")})
+	} else {
+		a.codes++
+		fields = append(fields, formField{"code", owned}, formField{"code2", nil}, formField{"magic", n.magic})
+	}
+	form, err := encodeForm(fields...)
+	clear(owned)
+	a.discardNext()
+	if err != nil {
+		return err
+	}
+	if err = a.prepare(ctx); err != nil {
+		clear(form)
+	} else {
+		var res *http.Response
+		var body []byte
+		res, body, err = a.wire.postLogin(ctx, form, budget)
+		if err == nil {
+			defer clear(body)
+			return a.accept(ctx, stage, res, body)
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	var cert *CertificateRejected
+	var held *loginReadTimeout
+	switch {
+	case errors.Is(err, ErrInvalidReply), errors.As(err, &cert):
+		return err
+	case stage == pushStage && errors.As(err, &held):
+		return ErrPushNotApproved
+	default:
+		return ErrSessionExpired
+	}
+}

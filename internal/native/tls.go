@@ -1,4 +1,4 @@
-// Package native implements the password-only TLS gateway protocol and PPP framing.
+// Package native implements the TLS gateway login protocol and PPP framing.
 // It does not configure interfaces, mutate routes, or obtain credentials itself.
 package native
 
@@ -192,7 +192,12 @@ func certificateText(text string) string {
 // The returned cleanup waits for any cancellation callback before clearing the deadline,
 // avoiding a stale callback poisoning a connection transferred to the tunnel reader.
 func (c *Client) deadline(ctx context.Context, conn net.Conn) func() {
-	until := time.Now().Add(c.timeout)
+	return ioDeadline(ctx, conn, c.timeout)
+}
+
+// ioDeadline bounds a single protocol phase and wakes it on cancellation.
+func ioDeadline(ctx context.Context, conn net.Conn, budget time.Duration) func() {
+	until := time.Now().Add(budget)
 	if end, ok := ctx.Deadline(); ok && end.Before(until) {
 		until = end
 	}

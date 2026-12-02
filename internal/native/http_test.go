@@ -211,16 +211,16 @@ func TestLoginRejections(t *testing.T) {
 		auth   bool
 	}{
 		{"tokeninfo", 200, "ret=2&tokeninfo=SECRET", "", true, false},
-		{"tokeninfo-cookie", 200, "ret=2&tokeninfo=SECRET", "SVPNCOOKIE=fixture", true, false},
+		{"tokeninfo-cookie", 200, "ret=2&tokeninfo=SECRET", "SVPNCOOKIE=fixture", false, false},
 		{"challenge", 200, "ret=6", "", true, false},
 		{"named-challenge", 200, "challenge=SECRET", "", true, false},
 		{"html-otp", 401, `<FORM ACTION="/remote/logincheck">SECRET</FORM>`, "", true, false},
 		{"auth", 200, "ret=0&message=SECRET", "", false, true},
-		{"ret-zero-cookie", 200, "ret=0", "SVPNCOOKIE=SECRET", false, true},
-		{"no-cookie", 200, "ret=1&message=SECRET", "", false, true},
-		{"empty-cookie", 200, "ret=1", "SVPNCOOKIE=", false, true},
-		{"large-cookie", 200, "ret=1", "SVPNCOOKIE=" + strings.Repeat("S", maxCookie+1), false, true},
-		{"invalid-cookie", 200, "ret=1", `SVPNCOOKIE="SECRET"`, false, true},
+		{"ret-zero-cookie", 200, "ret=0", "SVPNCOOKIE=SECRET", false, false},
+		{"no-cookie", 200, "ret=1&message=SECRET", "", false, false},
+		{"empty-cookie", 200, "ret=1", "SVPNCOOKIE=", false, false},
+		{"large-cookie", 200, "ret=1", "SVPNCOOKIE=" + strings.Repeat("S", maxCookie+1), false, false},
+		{"invalid-cookie", 200, "ret=1", `SVPNCOOKIE="SECRET"`, false, false},
 		{"large-body", 200, strings.Repeat("S", maxLoginBody+1), "", false, false},
 		{"large-header", 200, "ret=1", "SVPNCOOKIE=" + strings.Repeat("S", maxHTTPHeader), false, false},
 		{"redirect", 302, "SECRET", "", false, false},
@@ -383,9 +383,9 @@ func TestHTTPStatusFailures(t *testing.T) {
 }
 
 // TestRequiredHTTPConnectionClose verifies closing responses are rejected when the
-// login, index, or configuration connection must serve another protocol request.
+// index or configuration connection must serve another protocol request.
 func TestRequiredHTTPConnectionClose(t *testing.T) {
-	for _, path := range []string{"/remote/logincheck", "/remote/index", "/remote/fortisslvpn_xml"} {
+	for _, path := range []string{"/remote/index", "/remote/fortisslvpn_xml"} {
 		t.Run(path, func(t *testing.T) {
 			_, options := fakeGateway(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == path {
@@ -420,15 +420,15 @@ func TestRequiredHTTPConnectionClose(t *testing.T) {
 func TestCookieParsing(t *testing.T) {
 	for _, values := range [][]string{
 		{"SVPNCOOKIE=first", "SVPNCOOKIE=second"}, {"SVPNCOOKIE=SECRET space"},
-		{"SVPNCOOKIE=SECRET\\escape"}, {"other=SECRET"}, {"SVPNCOOKIE=SECRET\x7f"},
+		{"SVPNCOOKIE=SECRET\\escape"}, {"SVPNCOOKIE=SECRET\x7f"},
 	} {
 		header := http.Header{"Set-Cookie": values}
-		if value, err := sessionCookie(header); value != "" || !errors.Is(err, ErrAuthentication) {
+		if value, _, err := readCookie(header); value != "" || !errors.Is(err, ErrInvalidReply) {
 			t.Fatalf("cookie rejection: %v", err)
 		}
 	}
 	header := http.Header{"Set-Cookie": {"other=irrelevant", "SVPNCOOKIE=abc+/=; Secure"}}
-	if value, err := sessionCookie(header); err != nil || value != "SVPNCOOKIE=abc+/=" {
+	if value, _, err := readCookie(header); err != nil || value != "SVPNCOOKIE=abc+/=" {
 		t.Fatal("valid cookie rejected")
 	}
 }
@@ -551,5 +551,128 @@ func TestTunnelWaitsForPPP(t *testing.T) {
 	}
 	if got, err := ReadFrame(tunnel); err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("PPP exchange: %v %v", got, err)
+	}
+}
+
+// observingConn signals a test barrier immediately after the underlying read.
+type observingConn struct {
+	net.Conn
+	observe func()
+}
+
+// Read signals after bytes have been delivered, before the parser sees them.
+func (c observingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.observe()
+	}
+	return n, err
+}
+
+// TestLoginFormClearedBeforeRead inspects the encoded bytes while the reply is pending.
+func TestLoginFormClearedBeforeRead(t *testing.T) {
+	left, right := net.Pipe()
+	defer func() { _ = left.Close(); _ = right.Close() }()
+	form := []byte("credential=fixture")
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	conn := observingConn{left, func() { close(entered); <-release }}
+	wire := wireHTTP{conn: conn, reader: bufio.NewReader(conn), client: &Client{address: "gateway.test", timeout: time.Second}}
+	done := make(chan error, 1)
+	go func() { _, _, err := wire.postLogin(t.Context(), form, time.Second); done <- err }()
+	req, err := http.ReadRequest(bufio.NewReader(right))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = io.Copy(io.Discard, req.Body); err != nil {
+		t.Fatal(err)
+	}
+	_ = req.Body.Close()
+	_, err = io.WriteString(right, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	empty := bytes.Equal(form, make([]byte, len(form)))
+	close(release)
+	if err := <-done; err != nil || !empty {
+		t.Fatal("login form retained or reply failed", err)
+	}
+}
+
+// TestCookieOwnedBeforeAllocation cancels as the complete TLS reply enters the parser.
+func TestCookieOwnedBeforeAllocation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var armed atomic.Bool
+	var loggedOut atomic.Int32
+	_, options := fakeGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/remote/logincheck":
+			armed.Store(true)
+			w.Header().Set("Set-Cookie", "SVPNCOOKIE=fixture")
+			_, _ = io.WriteString(w, "ret=1")
+		case "/remote/logout":
+			if r.Header.Get("Cookie") == "SVPNCOOKIE=fixture" {
+				loggedOut.Add(1)
+			}
+		default:
+			t.Error("allocated after cancellation")
+		}
+	})
+	dial := options.DialContext
+	options.DialContext = func(ctx context.Context, n, a string) (net.Conn, error) {
+		conn, err := dial(ctx, n, a)
+		return observingConn{conn, func() {
+			if armed.Swap(false) {
+				cancel()
+			}
+		}}, err
+	}
+	client, err := NewClient(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred := loginCredentials()
+	_, err = client.beginAuth(ctx, cred)
+	if !errors.Is(err, context.Canceled) || loggedOut.Load() != 1 || !bytes.Equal(cred.Password, make([]byte, len(cred.Password))) {
+		t.Fatalf("lost ownership on cancellation: err=%v logouts=%d", err, loggedOut.Load())
+	}
+}
+
+// TestBareAndDuplicateSessionCookie rejects malformed occurrences in either order.
+func TestBareAndDuplicateSessionCookie(t *testing.T) {
+	for _, lines := range [][]string{{"SVPNCOOKIE"}, {"SVPNCOOKIE", "SVPNCOOKIE=x"}, {"SVPNCOOKIE=x", "SVPNCOOKIE"}} {
+		if _, _, err := readCookie(http.Header{"Set-Cookie": lines}); err == nil {
+			t.Fatal("accepted malformed session cookie")
+		}
+	}
+}
+
+// TestCookieOnlyEmptyBody acquires the session without allocating until requested.
+func TestCookieOnlyEmptyBody(t *testing.T) {
+	var count atomic.Int32
+	_, opts := fakeGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/remote/logincheck":
+			w.Header().Set("Set-Cookie", "SVPNCOOKIE=fixture")
+		case "/remote/logout":
+			count.Add(1)
+		default:
+			t.Error("unexpected allocation")
+		}
+	})
+	c, err := NewClient(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := c.beginAuth(t.Context(), loginCredentials())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.close()
+	a.close()
+	if count.Load() != 1 {
+		t.Fatal("expected one logout")
 	}
 }

@@ -1,0 +1,330 @@
+package native
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// TestAuthDecisionMatrix pins stage-specific failures and valid continuation shapes.
+func TestAuthDecisionMatrix(t *testing.T) {
+	const code = "ret=2,tokeninfo=,reqid=q,magic=m"
+	const push = "ret=2,tokeninfo=ftm_push,reqid=q"
+	for _, tc := range []struct {
+		stage        loginStage
+		status       int
+		body, cookie string
+		want         error
+	}{
+		{passwordStage, 200, code, "", nil},
+		{passwordStage, 200, push, "", nil},
+		{passwordStage, 200, code, "SVPNCOOKIE=; Max-Age=0", nil},
+		{passwordStage, 200, push, "SVPNCOOKIE=; Expires=Thu, 01 Jan 1970 00:00:00 GMT", nil},
+		{passwordStage, 200, code, "SVPNCOOKIE=; Max-Age=2", ErrInvalidReply},
+		{passwordStage, 200, code, "SVPNCOOKIE=x; Max-Age=0", ErrInvalidReply},
+		{passwordStage, 200, code, "SVPNCOOKIE=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=10", ErrInvalidReply},
+		{passwordStage, 200, "<html>challenge portal</html>", "SVPNCOOKIE=x", nil},
+		{passwordStage, 200, "ret=0", "", ErrAuthentication},
+		{passwordStage, 302, "", "", ErrSignInRefused},
+		{passwordStage, 401, "<form>", "", &UnsupportedMFA{}},
+		{passwordStage, 200, "ret=6", "", &UnsupportedMFA{}},
+		{passwordStage, 200, "tokeninfo=ftm_push_extra", "", &UnsupportedMFA{}},
+		{passwordStage, 200, "ret=1", "", ErrInvalidReply},
+		{passwordStage, 200, code, "SVPNCOOKIE=x", ErrInvalidReply},
+		{passwordStage, 200, push + ",reqid=b", "", ErrInvalidReply},
+		{passwordStage, 200, push + ",tokeninfo=", "", ErrInvalidReply},
+		{passwordStage, 200, "ret=2,reqid=q,tokeninfo=", "", ErrInvalidReply},
+		{passwordStage, 200, "ret=2,tokeninfo=ftm_push", "", ErrInvalidReply},
+		{passwordStage, 200, push + ",magic=" + strings.Repeat("a", 2049), "", ErrInvalidReply},
+		{passwordStage, 200, strings.Repeat("x=1,", 64) + code, "", ErrInvalidReply},
+		{pushStage, 200, "ret=0", "", ErrPushNotApproved},
+		{pushStage, 200, code, "", nil},
+		{pushStage, 200, strings.Replace(code, "ret=2", "ret=0", 1), "", nil},
+		{codeStage, 200, code, "", ErrInvalidReply},
+		{codeStage, 200, "ret=0", "", ErrCodeRejected},
+		{codeStage, 200, "ret=0&reqid=q", "", ErrInvalidReply},
+		{codeStage, 200, "ret=0,tokeninfo=,reqid=q,magic=m", "", nil}} {
+		res := &http.Response{StatusCode: tc.status, Header: make(http.Header)}
+		if tc.cookie != "" {
+			res.Header.Add("Set-Cookie", tc.cookie)
+		}
+		a := authAttempt{codes: 1}
+		err := a.accept(t.Context(), tc.stage, res, []byte(tc.body))
+		var unsupported *UnsupportedMFA
+		matches := errors.Is(err, tc.want)
+		if errors.As(tc.want, &unsupported) {
+			matches = errors.As(err, &unsupported)
+		}
+		if !matches {
+			t.Fatalf("stage %d status %d: got %v want %v", tc.stage, tc.status, err, tc.want)
+		}
+		if err == nil && (a.cookie != "") == (a.next != nil) {
+			t.Fatal("expected exactly one successor")
+		}
+		if errors.Is(err, ErrAuthentication) != (tc.want == ErrAuthentication) {
+			t.Fatal("wrong password rejection class")
+		}
+		a.discardNext()
+	}
+}
+
+// TestLoginShape excludes every raw value and uses fixed names and semantic labels.
+func TestLoginShape(t *testing.T) {
+	r, err := parseReply(&http.Response{StatusCode: 200, Close: true}, []byte("ret=47,tokeninfo=PRIVATE,reqid=PRIVATE,chal_msg=PRIVATE"))
+	if err != nil || r.shape() != "status=2xx close=true cookies=0 ret=other tokeninfo=X fields=reqid,ret,tokeninfo" {
+		t.Fatalf("unexpected diagnostic: %v %s", err, r.shape())
+	}
+}
+
+// FuzzLoginReply checks bounded parsing and exclusive ownership on every transition.
+func FuzzLoginReply(f *testing.F) {
+	f.Add("ret=2,tokeninfo=,reqid=%2B,magic=a+b", "SVPNCOOKIE=; Max-Age=0")
+	f.Add("<html/>", "SVPNCOOKIE=x")
+	f.Fuzz(func(t *testing.T, body, cookie string) {
+		if len(cookie) > maxHTTPHeader {
+			return
+		}
+		r, err := parseReply(&http.Response{StatusCode: 200, Header: http.Header{"Set-Cookie": {cookie}}}, []byte(body))
+		if len(r.shape()) > 256 {
+			t.Fatal("unbounded diagnostic")
+		}
+		if err != nil {
+			return
+		}
+		for _, stage := range []loginStage{passwordStage, pushStage, codeStage} {
+			a := authAttempt{codes: 1}
+			if err = a.decide(stage, r); err == nil && (a.cookie != "") == (a.next != nil) {
+				t.Fatal("ambiguous transition")
+			}
+			a.discardNext()
+		}
+	})
+}
+
+// startChallenge obtains a tested attempt from a local TLS gateway.
+func startChallenge(t *testing.T, opts Options) *authAttempt {
+	t.Helper()
+	c, err := NewClient(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := c.beginAuth(t.Context(), loginCredentials())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(a.close)
+	return a
+}
+
+// TestPushApproveDenyTimeout distinguishes rejection, approval, and a held read timeout.
+func TestPushApproveDenyTimeout(t *testing.T) {
+	for _, mode := range []string{"approve", "deny", "timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			release := make(chan struct{})
+			defer close(release)
+			_, opts := fakeGateway(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/remote/logout" {
+					return
+				}
+				if err := r.ParseForm(); err != nil {
+					t.Error(err)
+					return
+				}
+				if r.Form.Has("credential") {
+					_, _ = io.WriteString(w, "ret=2,tokeninfo=ftm_push,reqid=%2B+x")
+					return
+				}
+				if r.Form.Get("reqid") != "%2B+x" || r.Form.Get("ftmpush") != "1" || r.Form.Has("code") || r.Form.Has("magic") {
+					t.Error("wrong push form")
+				}
+				switch mode {
+				case "approve":
+					w.Header().Set("Set-Cookie", "SVPNCOOKIE=x")
+				case "deny":
+					_, _ = io.WriteString(w, "ret=0")
+				case "timeout":
+					w.Header().Set("Content-Length", "6")
+					w.WriteHeader(200)
+					w.(http.Flusher).Flush()
+					<-release
+				}
+			})
+			a := startChallenge(t, opts)
+			err := a.push(t.Context(), 100*time.Millisecond)
+			if mode == "approve" {
+				if err != nil || a.cookie == "" {
+					t.Fatal("missing approval", err)
+				}
+			} else if !errors.Is(err, ErrPushNotApproved) || errors.Is(err, ErrAuthentication) {
+				t.Fatal("incorrect push failure", err)
+			}
+			if a.next != nil {
+				t.Fatal("push remained replayable")
+			}
+		})
+	}
+}
+
+// TestWrongCodeReplacement requires new continuation fields after the first rejection.
+func TestWrongCodeReplacement(t *testing.T) {
+	var calls atomic.Int32
+	_, opts := fakeGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		i := calls.Add(1)
+		if i == 1 {
+			_, _ = io.WriteString(w, "ret=2,reqid=q1,tokeninfo=,magic=m1")
+			return
+		}
+		if err := r.ParseForm(); err != nil {
+			t.Error(err)
+			return
+		}
+		if r.Form.Has("credential") || r.Form.Has("ftmpush") || !r.Form.Has("code2") || r.Form.Get("magic") != fmt.Sprintf("m%d", i-1) || r.Form.Get("reqid") != fmt.Sprintf("q%d", i-1) || r.Form.Get("code") != "a+%" {
+			t.Error("incorrect code fields")
+		}
+		_, _ = fmt.Fprintf(w, "ret=0,reqid=q%d,tokeninfo=ftm_push,magic=m%d", i, i)
+	})
+	a := startChallenge(t, opts)
+	for i := range 2 {
+		owned := []byte("a+%")
+		err := a.code(t.Context(), owned)
+		if !bytes.Equal(owned, []byte{0, 0, 0}) || i == 0 && err != nil || i == 1 && !errors.Is(err, ErrCodeRejected) {
+			t.Fatal("incorrect retry or ownership", err)
+		}
+	}
+	if a.next != nil {
+		t.Fatal("third code permitted")
+	}
+}
+
+// TestContinuationEOFAndBufferedBytes requires a clean stream before selecting a peer.
+func TestContinuationEOFAndBufferedBytes(t *testing.T) {
+	for _, mode := range []string{"eof", "close", "buffered", "buffered-close"} {
+		t.Run(mode, func(t *testing.T) {
+			var writes atomic.Int32
+			server, opts := fakeGateway(t, func(w http.ResponseWriter, r *http.Request) {
+				if writes.Add(1) > 1 {
+					_, _ = io.WriteString(w, "ret=0")
+					return
+				}
+				c, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer func() { _ = c.Close() }()
+				body := "ret=2,tokeninfo=,magic=m,reqid=q"
+				closeHeader, extra := "", ""
+				if strings.Contains(mode, "close") {
+					closeHeader = "Connection: close\r\n"
+				}
+				if strings.Contains(mode, "buffered") {
+					extra = "unsolicited"
+				}
+				_, _ = fmt.Fprintf(c, "HTTP/1.1 200 OK\r\n%sContent-Length: %d\r\n\r\n%s%s", closeHeader, len(body), body, extra)
+			})
+			dial := opts.DialContext
+			var dials atomic.Int32
+			opts.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+				if dials.Add(1) > 1 && address != server.Listener.Addr().String() {
+					t.Error("fresh connection re-resolved hostname")
+				}
+				return dial(ctx, network, address)
+			}
+			a := startChallenge(t, opts)
+			err := a.code(t.Context(), []byte("1"))
+			if strings.Contains(mode, "buffered") {
+				if !errors.Is(err, ErrInvalidReply) || dials.Load() != 1 || writes.Load() != 1 {
+					t.Fatal("ignored buffered bytes", err)
+				}
+			} else if !errors.Is(err, ErrCodeRejected) || dials.Load() != 2 || writes.Load() != 2 {
+				t.Fatal("did not continue via fresh TLS", err)
+			}
+		})
+	}
+}
+
+// failingWriter injects a failed first write without disturbing the pre-write probe.
+type failingWriter struct {
+	net.Conn
+	n, calls int
+}
+
+// Write reports partial progress and a transport failure.
+func (w *failingWriter) Write([]byte) (int, error) { w.calls++; return w.n, io.ErrClosedPipe }
+
+// TestPartialWriteNeverReplays covers failures even before the first byte is confirmed.
+func TestPartialWriteNeverReplays(t *testing.T) {
+	for _, n := range []int{0, 1} {
+		_, opts := fakeGateway(t, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, "ret=2,tokeninfo=,magic=m,reqid=q")
+		})
+		a := startChallenge(t, opts)
+		fail := &failingWriter{Conn: a.wire.conn, n: n}
+		a.wire.conn = fail
+		for range 2 {
+			if err := a.code(t.Context(), []byte("1")); !errors.Is(err, ErrSessionExpired) {
+				t.Fatal(err)
+			}
+		}
+		if fail.calls != 1 {
+			t.Fatal("replayed a failed write")
+		}
+	}
+}
+
+// TestPushReadOutlivesWriteBudget holds a reply past the ordinary write deadline.
+func TestPushReadOutlivesWriteBudget(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	_, opts := fakeGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/remote/logout" {
+			return
+		}
+		if r.FormValue("ftmpush") == "1" {
+			close(entered)
+			<-release
+			w.Header().Set("Set-Cookie", "SVPNCOOKIE=x")
+			return
+		}
+		_, _ = io.WriteString(w, "ret=2,tokeninfo=ftm_push,reqid=q")
+	})
+	a := startChallenge(t, opts)
+	a.client.timeout = 50 * time.Millisecond
+	done := make(chan error, 1)
+	go func() { done <- a.push(t.Context(), time.Second) }()
+	<-entered
+	<-time.After(2 * a.client.timeout)
+	close(release)
+	if err := <-done; err != nil || a.cookie == "" {
+		t.Fatal("held push used write deadline", err)
+	}
+}
+
+// TestExpiredCode rejects an interrupted exchange without reusing its challenge.
+func TestExpiredCode(t *testing.T) {
+	_, opts := fakeGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.FormValue("code") == "" {
+			_, _ = io.WriteString(w, "ret=2,tokeninfo=,reqid=q,magic=m")
+			return
+		}
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_ = conn.Close()
+	})
+	a := startChallenge(t, opts)
+	err := a.code(t.Context(), []byte("1"))
+	if !errors.Is(err, ErrSessionExpired) || errors.Is(err, ErrAuthentication) || a.next != nil {
+		t.Fatal("interrupted code remained valid", err)
+	}
+}
