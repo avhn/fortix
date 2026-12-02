@@ -129,7 +129,7 @@ func TestAuthDecisionMatrix(t *testing.T) {
 		if tc.cookie != "" {
 			res.Header.Add("Set-Cookie", tc.cookie)
 		}
-		a := authAttempt{codes: 1}
+		a := authAttempt{client: &Client{host: "gateway.test"}, codes: 1}
 		err := a.accept(t.Context(), tc.stage, res, []byte(tc.body))
 		var unsupported *UnsupportedMFA
 		matches := errors.Is(err, tc.want)
@@ -153,12 +153,12 @@ func TestAuthDecisionMatrix(t *testing.T) {
 func TestLoginShape(t *testing.T) {
 	const body = "ret=47,tokeninfo=PRIVATE,reqid=PRIVATE,chal_msg=PRIVATE"
 	res := &http.Response{StatusCode: 200, Close: true, Header: make(http.Header)}
-	r, err := parseReply(res, []byte(body))
+	r, err := parseReply(res, []byte(body), "gateway.test")
 	if err != nil || r.shape() != "status=2xx close=true cookies=0 ret=other tokeninfo=X fields=reqid,ret,tokeninfo" {
 		t.Fatalf("unexpected diagnostic: %v %s", err, r.shape())
 	}
 	res.Header.Set("Set-Cookie", "SVPNCOOKIE=fixture")
-	var a authAttempt
+	a := authAttempt{client: &Client{host: "gateway.test"}}
 	err = a.accept(t.Context(), passwordStage, res, []byte("<html>\n"+body))
 	if !errors.Is(err, ErrInvalidReply) || LoginShape(err) != "status=2xx close=true cookies=1 ret=other tokeninfo=X fields=reqid,ret,tokeninfo" {
 		t.Fatalf("unexpected cookie-bearing diagnostic: %v %s", err, LoginShape(err))
@@ -168,7 +168,7 @@ func TestLoginShape(t *testing.T) {
 // FuzzLoginReply checks bounded parsing, exclusive ownership, and conflicting auth segments.
 func FuzzLoginReply(f *testing.F) {
 	f.Add("ret=2,tokeninfo=,reqid=%2B,magic=a+b", "SVPNCOOKIE=; Max-Age=0")
-	f.Add("<html/>", "SVPNCOOKIE=x")
+	f.Add("<html/>", `SVPNCOOKIE="x"; Domain=.gateway.test; Path=/remote; Expires=Tue, 09-Jun-2037 10:18:14 GMT`)
 	f.Add(redirectWithChallenge, "SVPNCOOKIE=x")
 	f.Add(redirectWithDenial, "SVPNCOOKIE=x")
 	f.Add(bomDenial, "SVPNCOOKIE=x")
@@ -179,7 +179,7 @@ func FuzzLoginReply(f *testing.F) {
 		if len(cookie) > maxHTTPHeader {
 			return
 		}
-		r, err := parseReply(&http.Response{StatusCode: 200, Header: http.Header{"Set-Cookie": {cookie}}}, []byte(body))
+		r, err := parseReply(&http.Response{StatusCode: 200, Header: http.Header{"Set-Cookie": {cookie}}}, []byte(body), "gateway.test")
 		if len(r.shape()) > 256 {
 			t.Fatal("unbounded diagnostic")
 		}

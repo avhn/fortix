@@ -269,10 +269,11 @@ func (r *loginReply) scanCookieBody(body []byte) error {
 }
 
 // parseReply recognizes complete fields without decoding literal percent or plus bytes.
-func parseReply(res *http.Response, body []byte) (loginReply, error) {
+// The configured host controls whether any session cookie is usable.
+func parseReply(res *http.Response, body []byte, host string) (loginReply, error) {
 	r := loginReply{fields: make(map[string][]byte), status: res.StatusCode, closing: res.Close}
 	var err error
-	r.cookie, r.cookies, err = readCookie(res)
+	r.cookie, r.cookies, err = readCookie(res, host)
 	if len(body) > maxLoginBody {
 		return r, ErrInvalidReply
 	}
@@ -318,15 +319,16 @@ func loginControl(c rune) bool { return c < 32 || c == 127 }
 
 // readCookie separates clearing cookies from usable session credentials. Duplicates
 // across headers and trailers, or any session cookie in a trailer, invalidate login.
-// A single distinct usable value is still returned for cleanup; ambiguous values are not.
-func readCookie(res *http.Response) (string, int, error) {
+// A single distinct usable wire value is returned for cleanup; ambiguous values are not.
+func readCookie(res *http.Response, host string) (string, int, error) {
 	occurrences, usable := 0, 0
 	value := ""
 	invalid := false
+	now := time.Now()
 	for i, headers := range [...]http.Header{res.Header, res.Trailer} {
 		for _, line := range headers.Values("Set-Cookie") {
 			pair, attrs, _ := strings.Cut(line, ";")
-			name, v, ok := strings.Cut(strings.TrimSpace(pair), "=")
+			name, v, ok := strings.Cut(strings.Trim(pair, " \t"), "=")
 			if strings.TrimSpace(name) != "SVPNCOOKIE" {
 				continue
 			}
@@ -334,11 +336,12 @@ func readCookie(res *http.Response) (string, int, error) {
 			if i == 1 {
 				invalid = true // A trailer value can be used only for logout.
 			}
-			if !ok || name != "SVPNCOOKIE" || !validCookieValue(v) || !validCookieLifetime(attrs, v == "") {
+			empty := v == "" || v == `""`
+			if !ok || name != "SVPNCOOKIE" || !validCookieValue(v) || !validCookieAttrs(attrs, host, empty, now) {
 				invalid = true
 				continue
 			}
-			if v != "" {
+			if !empty {
 				usable++
 				if usable == 1 {
 					value = v
@@ -357,10 +360,13 @@ func readCookie(res *http.Response) (string, int, error) {
 	return value, usable, nil
 }
 
-// validCookieValue admits bounded cookie-octets, leaving empty-value policy to expiry checks.
+// validCookieValue admits bounded cookie-octets, allowing one quote pair without changing the wire value.
 func validCookieValue(value string) bool {
 	if len(value) > maxCookie {
 		return false
+	}
+	if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
+		value = value[1 : len(value)-1]
 	}
 	for i := range len(value) {
 		b := value[i]
@@ -371,28 +377,42 @@ func validCookieValue(value string) bool {
 	return true
 }
 
-// validCookieLifetime rejects ambiguous, malformed, or contradictory expiry directives.
-func validCookieLifetime(attrs string, empty bool) bool {
-	var haveAge, haveExpires bool
+// validCookieAttrs accepts only consistent expiry and scope for the configured gateway.
+// An empty cookie is valid only as a clearing directive.
+func validCookieAttrs(attrs, host string, empty bool, now time.Time) bool {
+	var haveAge, haveExpires, haveDomain, havePath bool
 	for attr := range strings.SplitSeq(attrs, ";") {
 		key, v, _ := strings.Cut(attr, "=")
 		v = strings.TrimSpace(v)
 		var expired bool
 		switch strings.ToLower(strings.TrimSpace(key)) {
 		case "expires":
-			when, err := http.ParseTime(v)
-			if haveExpires || err != nil {
+			when, ok := parseCookieDate(v)
+			if haveExpires || !ok {
 				return false
 			}
 			haveExpires = true
-			expired = !when.After(time.Now())
+			expired = !when.After(now)
 		case "max-age":
-			age, err := strconv.ParseUint(v, 10, 63)
-			if haveAge || err != nil || len(v) > 1 && v[0] == '0' {
+			digits, negative := strings.CutPrefix(v, "-")
+			age, err := strconv.ParseUint(digits, 10, 63)
+			if haveAge || err != nil || len(digits) > 1 && digits[0] == '0' {
 				return false
 			}
 			haveAge = true
-			expired = age == 0
+			expired = negative || age == 0
+		case "domain":
+			if haveDomain || !cookieDomainMatches(host, v) {
+				return false
+			}
+			haveDomain = true
+			continue
+		case "path":
+			if havePath || v != "/" && v != "/remote" && v != "/remote/" {
+				return false
+			}
+			havePath = true
+			continue
 		default:
 			continue
 		}
@@ -401,6 +421,16 @@ func validCookieLifetime(attrs string, empty bool) bool {
 		}
 	}
 	return !empty || haveAge || haveExpires
+}
+
+// cookieDomainMatches allows equal hosts or a DNS suffix at a label boundary, never an IP suffix.
+func cookieDomainMatches(host, domain string) bool {
+	domain = strings.TrimPrefix(domain, ".")
+	if !validHost(domain) {
+		return false
+	}
+	return strings.EqualFold(host, domain) || net.ParseIP(host) == nil && net.ParseIP(domain) == nil &&
+		strings.HasSuffix(strings.ToLower(host), "."+strings.ToLower(domain))
 }
 
 // shape formats only semantic classes and compiled field names; no raw values escape.
@@ -448,14 +478,14 @@ func (e *replyError) Shape() string { return e.shape }
 func (a *authAttempt) postLogin(ctx context.Context, form []byte, budget time.Duration) (*http.Response, []byte, error) {
 	res, body, err := a.wire.postLogin(ctx, form, budget)
 	if err != nil && res != nil {
-		a.cookie, _, _ = readCookie(res)
+		a.cookie, _, _ = readCookie(res, a.client.host)
 	}
 	return res, body, err
 }
 
 // accept owns any uniquely usable cookie before classifying the reply or honoring cancellation.
 func (a *authAttempt) accept(ctx context.Context, stage loginStage, res *http.Response, body []byte) error {
-	r, err := parseReply(res, body)
+	r, err := parseReply(res, body, a.client.host)
 	a.cookie = r.cookie
 	if err == nil {
 		err = a.decide(stage, r)

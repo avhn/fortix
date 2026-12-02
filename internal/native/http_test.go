@@ -87,19 +87,25 @@ func loginCredentials() Credentials {
 // TestGatewaySequence verifies endpoint order, TLS identity, form encoding, tunnel Host,
 // buffered frame delivery, and fresh-connection logout without proxy environment use.
 func TestGatewaySequence(t *testing.T) {
-	testGatewaySequence(t, false)
+	for _, tc := range []struct{ name, value string }{
+		{"unquoted", "fixture-token"}, {"quoted", `"fixture-token"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testGatewaySequence(t, false, "SVPNCOOKIE="+tc.value)
+		})
+	}
 }
 
 // TestGatewayAllocationClose verifies a fully consumed closing allocation response is
 // followed by configuration and tunnel setup on a new verified TLS connection.
 func TestGatewayAllocationClose(t *testing.T) {
-	testGatewaySequence(t, true)
+	testGatewaySequence(t, true, "SVPNCOOKIE=fixture-token")
 }
 
 // testGatewaySequence exercises authentication through logout against a fake gateway.
 // closeAllocation closes the allocation response connection to test mandatory TLS
 // reconnection, while connection identities verify configuration and tunnel reuse.
-func testGatewaySequence(t *testing.T, closeAllocation bool) {
+func testGatewaySequence(t *testing.T, closeAllocation bool, cookie string) {
 	t.Helper()
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
 	t.Setenv("ALL_PROXY", "http://127.0.0.1:1")
@@ -124,12 +130,12 @@ func testGatewaySequence(t *testing.T, closeAllocation bool) {
 			if r.Method != http.MethodPost || r.Form.Get("username") != "test+user" || r.Form.Get("credential") != "not-a-secret&=" || r.Form.Get("realm") != "office" || r.Form.Get("ajax") != "1" {
 				t.Error("incorrect login form")
 			}
-			w.Header().Set("Set-Cookie", "SVPNCOOKIE=fixture-token; Secure; HttpOnly")
+			w.Header().Set("Set-Cookie", cookie+"; Domain=.GATEWAY.TEST; Path=/; Secure; HttpOnly")
 			w.Header().Set("Content-Encoding", "Identity")
 			_, _ = io.WriteString(w, "ret=1")
 			return
 		}
-		if r.Method != http.MethodGet || r.Header.Get("Cookie") != "SVPNCOOKIE=fixture-token" {
+		if r.Method != http.MethodGet || r.Header.Get("Cookie") != cookie {
 			t.Error("missing session cookie or wrong method")
 		}
 		switch r.URL.Path {
@@ -221,7 +227,7 @@ func TestLoginRejections(t *testing.T) {
 		{"no-cookie", 200, "ret=1&message=SECRET", "", false, false},
 		{"empty-cookie", 200, "ret=1", "SVPNCOOKIE=", false, false},
 		{"large-cookie", 200, "ret=1", "SVPNCOOKIE=" + strings.Repeat("S", maxCookie+1), false, false},
-		{"invalid-cookie", 200, "ret=1", `SVPNCOOKIE="SECRET"`, false, false},
+		{"invalid-cookie", 200, "ret=1", `SVPNCOOKIE="SECRET space"`, false, false},
 		{"large-body", 200, strings.Repeat("S", maxLoginBody+1), "", false, false},
 		{"large-header", 200, "ret=1", "SVPNCOOKIE=" + strings.Repeat("S", maxHTTPHeader), false, false},
 		{"redirect", 302, "SECRET", "", false, false},
@@ -313,14 +319,15 @@ func TestBoundedResponseContentEncoding(t *testing.T) {
 		{"all identity", "Content-Encoding: Identity,\tIDENTITY\r\nContent-Encoding: identity\r\n", "", nil},
 		{"second field", "Content-Encoding: identity\r\nContent-Encoding: gzip\r\n", "", ErrInvalidReply},
 		{"second token", "Content-Encoding: identity, gzip\r\n", "", ErrInvalidReply},
-		{"empty field", "Content-Encoding:\r\n", "", ErrInvalidReply},
-		{"empty token", "Content-Encoding: identity,\r\n", "", ErrInvalidReply},
+		{"empty field", "Content-Encoding:\r\n", "", nil},
+		{"empty tokens", "Content-Encoding: , identity, \t,\r\n", "", nil},
+		{"empty trailer token", "Content-Encoding: identity\r\n", "Content-Encoding: ,\r\n", nil},
 		{"trailer", "Content-Encoding: identity\r\n", "Content-Encoding: gzip\r\n", ErrInvalidReply},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			framing := "Content-Length: 2\r\n\r\nok"
 			if tc.trailer != "" {
-				framing = "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n" + tc.trailer + "\r\n"
+				framing = "Transfer-Encoding: ChUnKeD\r\n\r\n2\r\nok\r\n0\r\n" + tc.trailer + "\r\n"
 			}
 			data := "HTTP/1.1 200 OK\r\n" + tc.fields + framing
 			wire := wireHTTP{reader: bufio.NewReader(strings.NewReader(data))}
@@ -464,14 +471,18 @@ func TestCookieParsing(t *testing.T) {
 	for _, values := range [][]string{
 		{"SVPNCOOKIE=first", "SVPNCOOKIE=second"}, {"SVPNCOOKIE=SECRET space"},
 		{"SVPNCOOKIE=SECRET\\escape"}, {"SVPNCOOKIE=SECRET\x7f"},
+		{`SVPNCOOKIE="fixture`}, {`SVPNCOOKIE=fixture"`}, {`SVPNCOOKIE=""fixture""`},
+		{`SVPNCOOKIE="fixture space"`}, {`SVPNCOOKIE="fixture,other"`},
+		{"SVPNCOOKIE=\"fixture\"\u00a0"},
+		{`SVPNCOOKIE=fixture`, `SVPNCOOKIE="fixture"`},
 	} {
 		header := http.Header{"Set-Cookie": values}
-		if value, _, err := readCookie(&http.Response{Header: header}); value != "" || !errors.Is(err, ErrInvalidReply) {
+		if value, _, err := readCookie(&http.Response{Header: header}, "gateway.test"); value != "" || !errors.Is(err, ErrInvalidReply) {
 			t.Fatalf("cookie rejection: %v", err)
 		}
 	}
 	header := http.Header{"Set-Cookie": {"other=irrelevant", "SVPNCOOKIE=abc+/=; Secure"}}
-	if value, _, err := readCookie(&http.Response{Header: header}); err != nil || value != "SVPNCOOKIE=abc+/=" {
+	if value, _, err := readCookie(&http.Response{Header: header}, "gateway.test"); err != nil || value != "SVPNCOOKIE=abc+/=" {
 		t.Fatal("valid cookie rejected")
 	}
 }
@@ -707,6 +718,8 @@ func TestRejectedLoginLogsOut(t *testing.T) {
 		{"refused", "", 403, ErrSignInRefused, nil, 1},
 		{"duplicate equal cookie", "", 200, ErrInvalidReply, []string{"SVPNCOOKIE=fixture; Secure", "SVPNCOOKIE=fixture; Path=/"}, 1},
 		{"distinct usable cookies", "", 200, ErrInvalidReply, []string{"SVPNCOOKIE=fixture", "SVPNCOOKIE=other", "SVPNCOOKIE=fixture"}, 0},
+		{"login-only path", "", 200, ErrInvalidReply, []string{"SVPNCOOKIE=fixture; Path=/remote/logincheck"}, 0},
+		{"unrelated domain", "", 200, ErrInvalidReply, []string{"SVPNCOOKIE=fixture; Domain=other.example"}, 0},
 		{"expired cookie", "", 200, ErrInvalidReply, []string{"SVPNCOOKIE=fixture; Max-Age = 0"}, 0},
 		{"malformed expiry", "", 200, ErrInvalidReply, []string{"SVPNCOOKIE=fixture; Expires = invalid"}, 0},
 	} {
@@ -843,7 +856,7 @@ func TestLoginUsernameCharacterLimit(t *testing.T) {
 // TestBareAndDuplicateSessionCookie rejects malformed occurrences in either order.
 func TestBareAndDuplicateSessionCookie(t *testing.T) {
 	for _, lines := range [][]string{{"SVPNCOOKIE"}, {"SVPNCOOKIE", "SVPNCOOKIE=x"}, {"SVPNCOOKIE=x", "SVPNCOOKIE"}} {
-		if _, _, err := readCookie(&http.Response{Header: http.Header{"Set-Cookie": lines}}); err == nil {
+		if _, _, err := readCookie(&http.Response{Header: http.Header{"Set-Cookie": lines}}, "gateway.test"); err == nil {
 			t.Fatal("accepted malformed session cookie")
 		}
 	}
@@ -874,5 +887,136 @@ func TestCookieOnlyEmptyBody(t *testing.T) {
 	a.close()
 	if count.Load() != 1 {
 		t.Fatal("expected one logout")
+	}
+}
+
+// TestCookieExpiry covers cookie-date formats and distinguishes clearing from malformed directives.
+func TestCookieExpiry(t *testing.T) {
+	for _, tc := range []struct {
+		name, cookie, want string
+		invalid            bool
+	}{
+		{"rfc1123 future", "fixture; Expires=Tue, 09 Jun 2037 10:18:14 GMT", "fixture", false},
+		{"rfc850 future", "fixture; Expires=Tuesday, 09-Jun-37 10:18:14 GMT", "fixture", false},
+		{"asctime future", "fixture; Expires=Tue Jun  9 10:18:14 2037", "fixture", false},
+		{"dash future", "fixture; Expires=Tue, 09-Jun-2037 10:18:14 GMT", "fixture", false},
+		{"rfc1123 past", "; Expires=Fri, 09 Jun 1995 10:18:14 GMT", "", false},
+		{"rfc850 past", "; Expires=Friday, 09-Jun-95 10:18:14 GMT", "", false},
+		{"asctime past", "; Expires=Fri Jun  9 10:18:14 1995", "", false},
+		{"dash past", "fixture; Expires=Fri, 09-Jun-1995 10:18:14 GMT", "", true},
+		{"negative max age", "; Max-Age=-1", "", false},
+		{"negative max age nonempty", "fixture; Max-Age=-1", "", true},
+		{"zero max age quoted empty", `""; Max-Age=0`, "", false},
+		{"duplicate max age", "fixture; Max-Age=1; max-age=1", "", true},
+		{"duplicate expires", "fixture; Expires=09-Jun-2037 10:18:14; Expires=09-Jun-2037 10:18:14", "", true},
+		{"contradictory lifetime", "; Max-Age=0; Expires=09-Jun-2037 10:18:14", "", true},
+		{"invalid calendar date", "fixture; Expires=31-Feb-2037 10:18:14", "", true},
+		{"invalid time", "fixture; Expires=09-Jun-2037 24:18:14", "", true},
+		{"invalid year", "; Expires=09-Jun-1600 10:18:14", "", true},
+		{"missing time", "fixture; Expires=09-Jun-2037", "", true},
+		{"malformed max age", "fixture; Max-Age=+1", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := &http.Response{Header: http.Header{"Set-Cookie": {"SVPNCOOKIE=" + tc.cookie}}}
+			got, count, err := readCookie(res, "gateway.test")
+			want, wantCount := "", 0
+			if tc.want != "" {
+				want, wantCount = "SVPNCOOKIE="+tc.want, 1
+			}
+			if got != want || count != wantCount || (err != nil) != tc.invalid {
+				t.Fatalf("unexpected cookie ownership: usable=%d, invalid=%t", count, err != nil)
+			}
+		})
+	}
+}
+
+// TestRejectedTransferFraming checks rejection before login and bounded page classification.
+func TestRejectedTransferFraming(t *testing.T) {
+	const cookie = `SVPNCOOKIE="fixture"`
+	for _, tc := range []struct {
+		name, framing, attributes, chunks string
+		wantLogouts                       int
+	}{
+		{"length with chunked", "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n", "", "", 1},
+		{"duplicate fields", "Transfer-Encoding: chunked\r\ntransfer-encoding: chunked\r\n", "", "", 1},
+		{"coding list", "Transfer-Encoding: chunked, chunked\r\n", "", "", 1},
+		{"empty coding token", "Transfer-Encoding: chunked,\r\n", "", "", 1},
+		{"other coding", "Transfer-Encoding: identity\r\n", "", "", 1},
+		{"empty value", "Transfer-Encoding:\r\n", "", "", 1},
+		{"folded list", "Transfer-Encoding: chunked,\r\n chunked\r\n", "", "", 1},
+		{"scoped cookie", "Transfer-Encoding: identity\r\n", "; Path=/remote/logincheck", "", 0},
+		{"length with distinct trailer", "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n", "", "Set-Cookie: SVPNCOOKIE=other\r\n", 0},
+		{"malformed length with distinct trailer", "Transfer-Encoding: chunked\r\nContent-Length: invalid\r\n", "", "Set-Cookie: SVPNCOOKIE=other\r\n", 0},
+		{"length with trailer only", "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n", "; Path=/remote/logincheck", "Set-Cookie: " + cookie + "\r\n", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := "HTTP/1.1 200 OK\r\nSet-Cookie: " + cookie + tc.attributes + "\r\n" + tc.framing + "\r\n5\r\nret=1\r\n0\r\n" + tc.chunks + "\r\n"
+			wire := wireHTTP{reader: bufio.NewReader(strings.NewReader(data))}
+			if _, body, err := wire.reply(t.Context(), "/remote/fortisslvpn_xml", MaxConfigBytes); !errors.Is(err, ErrInvalidReply) || body != nil {
+				t.Errorf("bounded page accepted invalid framing: invalid=%t, body length=%d", errors.Is(err, ErrInvalidReply), len(body))
+			}
+			var logouts atomic.Int32
+			_, opts := fakeGateway(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/remote/logincheck":
+					conn, _, err := w.(http.Hijacker).Hijack()
+					if err != nil {
+						t.Error("could not write test reply")
+						return
+					}
+					defer func() { _ = conn.Close() }()
+					_, _ = io.WriteString(conn, data)
+				case "/remote/logout":
+					logouts.Add(1)
+					if r.Method != http.MethodGet || r.Header.Get("Cookie") != cookie {
+						t.Error("logout used the wrong method or cookie representation")
+					}
+				default:
+					t.Error("allocated after invalid framing")
+				}
+			})
+			client, err := NewClient(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn, err := client.Login(t.Context(), loginCredentials())
+			if conn != nil {
+				_ = conn.Close()
+			}
+			if !errors.Is(err, ErrInvalidReply) || int(logouts.Load()) != tc.wantLogouts {
+				t.Fatalf("invalid framing: invalid=%t, logout count=%d", errors.Is(err, ErrInvalidReply), logouts.Load())
+			}
+			if err.Error() != ErrInvalidReply.Error() || LoginShape(err) == "" || strings.Contains(LoginShape(err), "fixture") {
+				t.Fatal("missing or non-redacted diagnostic")
+			}
+		})
+	}
+}
+
+// TestCookieScope checks DNS label boundaries, bare IP matching, and all allowed VPN paths.
+func TestCookieScope(t *testing.T) {
+	for _, tc := range []struct {
+		host, attrs string
+		usable      bool
+	}{
+		{"vpn.example.com", "Domain=.EXAMPLE.COM; Path=/remote", true},
+		{"vpn.example.com", "Domain=VPN.EXAMPLE.COM; Path=/remote/", true},
+		{"vpn.example.com", "Path=/", true},
+		{"vpn.example.com", "Domain=pn.example.com", false},
+		{"vpn.example.com", "Domain=", false},
+		{"vpn.example.com", "Path=/remote/logincheck", false},
+		{"vpn.example.com", "Path=/remot", false},
+		{"vpn.example.com", "Path=/remote; Path=/", false},
+		{"vpn.example.com", "Domain=example.com; Domain=vpn.example.com", false},
+		{"192.0.2.1", "Domain=192.0.2.1", true},
+		{"192.0.2.1", "Domain=0.2.1", false},
+		{"2001:db8::1", "Domain=2001:DB8::1", true},
+		{"2001:db8::1", "Domain=2001:db8::2", false},
+	} {
+		res := &http.Response{Header: http.Header{"Set-Cookie": {"SVPNCOOKIE=fixture; " + tc.attrs}}}
+		value, count, err := readCookie(res, tc.host)
+		if (value != "") != tc.usable || (count == 1) != tc.usable || (err == nil) != tc.usable {
+			t.Errorf("host %s, attributes %s: unexpected cookie ownership (usable=%d, invalid=%t)", tc.host, tc.attrs, count, err != nil)
+		}
 	}
 }

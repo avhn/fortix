@@ -116,14 +116,24 @@ and `ajax=1`. A continuation posts `username`, `realm`, `reqid`, and any `polid`
 empty `code2`, and `magic` for a typed code. Redirects are not followed and
 credentials are never replayed through another backend.
 
-Bounded HTTP responses accept no `Content-Encoding` fields or only `identity`
-codings. Each comma-separated token in every field is checked case-insensitively
-with surrounding HTTP whitespace ignored. Unsupported codings are rejected
-before response classification.
+Bounded HTTP responses accept only `identity` content coding. Every
+`Content-Encoding` field is checked case-insensitively, ignoring HTTP whitespace
+around each comma-separated token and skipping empty elements. If present,
+`Transfer-Encoding` must be one `chunked` value with no `Content-Length` field.
+Unsupported codings and invalid transfer framing are rejected before response
+classification.
 
 Success requires HTTP 200 and one usable `SVPNCOOKIE` in the response headers,
-without duplicates. Expired or malformed cookies are not usable. Any `SVPNCOOKIE`
-in a `Set-Cookie` trailer rejects the reply. For a reply carrying a usable cookie,
+without duplicates. The cookie must contain nonempty cookie-octets, optionally
+wrapped in one matched quote pair, and is sent back in its original representation.
+`Expires` uses the RFC 6265 cookie-date format, including common legacy date
+spellings. A past `Expires` or nonpositive `Max-Age` cannot establish a session;
+malformed, duplicate, or contradictory expiry directives reject the reply.
+If present, `Domain` must match the configured gateway host case-insensitively,
+ignoring one leading dot. DNS suffixes must match at a label boundary; IP literals
+must match exactly. `Path`, if present, must be `/`, `/remote`, or `/remote/`.
+An out-of-scope cookie is never sent, including for logout. Any `SVPNCOOKIE` in a
+`Set-Cookie` trailer rejects the reply. For a reply carrying a usable cookie,
 commas, ampersands, CR, and LF delimit segments throughout the bounded body.
 Each segment is trimmed of ASCII whitespace and any leading UTF-8 BOMs. The key
 is the text before the first `=`, matched case-insensitively after trimming ASCII

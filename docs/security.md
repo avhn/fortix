@@ -56,10 +56,15 @@ Backend selection is limited to `native` or `openfortivpn`; it cannot select an
 arbitrary executable. Native supports password and standard FortiToken push/code
 continuations without silent backend fallback. Its HTTP headers/bodies, XML, TLS
 frames, and PPP negotiation are bounded; redirects and server error bodies are
-not replayed or exposed as diagnostics. Every `Content-Encoding` token in a
-bounded HTTP response must be `identity`, matched case-insensitively after
-trimming HTTP whitespace. Login success requires HTTP 200 and exactly one
-usable `SVPNCOOKIE` in the headers, with no duplicates or `SVPNCOOKIE` trailers.
+not replayed or exposed as diagnostics. Every nonempty `Content-Encoding`
+token in a bounded HTTP response must be `identity`, matched case-insensitively
+after trimming HTTP whitespace. Responses with `Transfer-Encoding` are rejected
+unless it is a single `chunked` value and `Content-Length` is absent.
+Login success requires HTTP 200 and exactly one usable `SVPNCOOKIE` in the
+headers, with no duplicates or `SVPNCOOKIE` trailers. Expired, malformed, or
+out-of-scope cookies are never sent back, even for logout. If given, the cookie's
+`Domain` must match the configured gateway and its `Path` must cover `/remote/`.
+A usable cookie is sent in its original quoted or unquoted representation.
 For cookie-bearing replies, Native scans the whole bounded body at commas,
 ampersands, CR, and LF, trimming ASCII whitespace and any leading UTF-8 BOMs
 from each segment. Auth keys are matched case-insensitively after trimming ASCII

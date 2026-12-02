@@ -9,9 +9,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/textproto"
 	"strconv"
 	"strings"
-
 	"sync"
 	"time"
 )
@@ -207,11 +207,11 @@ func (w *wireHTTP) request(ctx context.Context, path, cookie string, limit int64
 	return w.reply(ctx, path, limit)
 }
 
-// identityEncoding admits only identity codings, including when no coding is specified.
+// identityEncoding admits only identity codings and ignores empty HTTP list elements.
 func identityEncoding(fields http.Header) bool {
 	for _, field := range fields.Values("Content-Encoding") {
 		for coding := range strings.SplitSeq(field, ",") {
-			if !strings.EqualFold(strings.Trim(coding, " \t"), "identity") {
+			if coding = strings.Trim(coding, " \t"); coding != "" && !strings.EqualFold(coding, "identity") {
 				return false
 			}
 		}
@@ -219,26 +219,60 @@ func identityEncoding(fields http.Header) bool {
 	return true
 }
 
-// reply reads one bounded HTTP response without discarding prefetched tunnel bytes.
-func (w *wireHTTP) reply(ctx context.Context, path string, limit int64) (*http.Response, []byte, error) {
-	// Parse in one reader so prefetched bytes remain visible to the next probe.
+// peekHead bounds the raw response header and leaves prefetched bytes in the shared reader.
+func (w *wireHTTP) peekHead() ([]byte, error) {
 	for n := 1; ; n++ {
 		if n > maxHTTPHeader {
-			return nil, nil, ErrInvalidReply
+			return nil, ErrInvalidReply
 		}
 		p, err := w.reader.Peek(n)
 		if err != nil {
 			if n > 1 && errors.Is(err, io.EOF) {
-				return nil, nil, ErrInvalidReply
+				return nil, ErrInvalidReply
 			}
-			return nil, nil, err
+			return nil, err
 		}
 		if bytes.HasSuffix(p, []byte("\r\n\r\n")) {
-			break
+			return p, nil
 		}
 	}
-	response, err := http.ReadResponse(w.reader, nil)
+}
+
+// reply reads one bounded HTTP response without discarding prefetched tunnel bytes.
+func (w *wireHTTP) reply(ctx context.Context, path string, limit int64) (*http.Response, []byte, error) {
+	head, err := w.peekHead()
 	if err != nil {
+		return nil, nil, err
+	}
+	// ReadResponse normalizes transfer framing and can drop both the length and the headers.
+	status, fields, _ := bytes.Cut(head, []byte("\n"))
+	raw, err := textproto.NewReader(bufio.NewReader(bytes.NewReader(fields))).ReadMIMEHeader()
+	if err != nil {
+		return nil, nil, ErrInvalidReply
+	}
+	header := http.Header(raw)
+	te := header.Values("Transfer-Encoding")
+	chunked := len(te) == 1 && strings.EqualFold(te[0], "chunked")
+	badFraming := len(te) != 0 && (!chunked || len(header.Values("Content-Length")) != 0)
+	login := path == "/remote/logincheck"
+	reader := w.reader
+	if badFraming {
+		if !login {
+			return nil, nil, ErrInvalidReply
+		}
+		if !chunked {
+			return &http.Response{Header: header}, nil, ErrInvalidReply
+		}
+		reader, err = w.chunkedCleanupReader(len(head), status, header)
+		if err != nil {
+			return &http.Response{Header: header}, nil, ErrInvalidReply
+		}
+	}
+	response, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		if badFraming {
+			return &http.Response{Header: header}, nil, ErrInvalidReply
+		}
 		return nil, nil, ErrInvalidReply
 	}
 	// Once headers are parsed, login must be able to recover a cookie even on body failure.
@@ -247,11 +281,11 @@ func (w *wireHTTP) reply(ctx context.Context, path string, limit int64) (*http.R
 	}
 	identity := identityEncoding(response.Header)
 	// Read bounded chunk framing on rejected logins too: a trailer can change logout ownership.
-	if !identity && (path != "/remote/logincheck" || len(response.TransferEncoding) == 0) {
+	if (badFraming || !identity) && (!login || len(response.TransferEncoding) == 0) {
 		return response, nil, ErrInvalidReply
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
-	if !identity || !identityEncoding(response.Trailer) {
+	if badFraming || !identity || !identityEncoding(response.Trailer) {
 		clear(body)
 		return response, nil, ErrInvalidReply
 	}
@@ -280,6 +314,24 @@ func (w *wireHTTP) reply(ctx context.Context, path string, limit int64) (*http.R
 		return nil, nil, err
 	}
 	return response, body, nil
+}
+
+// chunkedCleanupReader drops conflicting lengths from an already rejected login reply.
+// A single chunked coding still permits a bounded trailer scan for logout ownership.
+// The replacement reader is never used for a successful reply or subsequent request.
+func (w *wireHTTP) chunkedCleanupReader(size int, status []byte, header http.Header) (*bufio.Reader, error) {
+	var head bytes.Buffer
+	head.Write(status)
+	head.WriteByte('\n')
+	header.Del("Content-Length")
+	if err := header.Write(&head); err != nil {
+		return nil, err
+	}
+	head.WriteString("\r\n")
+	if _, err := w.reader.Discard(size); err != nil {
+		return nil, err
+	}
+	return bufio.NewReaderSize(io.MultiReader(&head, w.reader), maxHTTPHeader), nil
 }
 
 // formField pairs a compiled form key with its unescaped value.
@@ -353,8 +405,13 @@ func (w *wireHTTP) postLogin(ctx context.Context, body []byte, readBudget time.D
 	if errors.Is(err, ErrInvalidReply) {
 		shape := "headers=unavailable"
 		if res != nil {
-			r, _ := parseReply(res, nil)
-			shape = r.shape()
+			if res.StatusCode == 0 {
+				_, count, _ := readCookie(res, w.client.host)
+				shape = fmt.Sprintf("headers=available framing=invalid cookies=%d", count)
+			} else {
+				r, _ := parseReply(res, nil, w.client.host)
+				shape = r.shape()
+			}
 		}
 		return res, nil, &replyError{err, shape}
 	}
