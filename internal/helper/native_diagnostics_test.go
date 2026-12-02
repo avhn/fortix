@@ -3,8 +3,13 @@
 package helper
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -60,6 +65,70 @@ func TestNativeOutcomeDetails(t *testing.T) {
 			got := nativeOutcome(backend.Outcome{ExitCode: 1}, tc.err)
 			if got.Failure != tc.failure || got.Detail != tc.detail {
 				t.Fatalf("outcome %+v, want %q %q", got, tc.failure, tc.detail)
+			}
+		})
+	}
+}
+
+// TestNativeInvalidLoginDiagnostics verifies wire failures reach disk and live logs without raw bytes.
+func TestNativeInvalidLoginDiagnostics(t *testing.T) {
+	const (
+		sentinel = "fixture-private-wire-content"
+		code     = "ret=2,tokeninfo=,reqid=q,magic=m"
+	)
+	for _, tc := range []struct {
+		name, response, shape string
+		answerCode            bool
+	}{
+		{"malformed header", "HTTP/1.1 200 OK\r\n" + sentinel + "\r\n\r\n", "headers=unavailable", false},
+		{"truncated header", "HTTP/1.1 200 OK\r\nX-Fixture: " + sentinel + "\r\n", "headers=unavailable", false},
+		{"buffered before code", fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s%s", len(code), code, sentinel), "stage=continuation desync", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := &assemblyNetwork{}
+			implementation, _ := assemblyBackendWithGateway(t, n, "", func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path != "/remote/logincheck" || r.ParseForm() != nil || !r.PostForm.Has("credential") {
+					t.Error("unexpected request after invalid reply")
+					w.WriteHeader(http.StatusBadRequest)
+					return true
+				}
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Error(err)
+					return true
+				}
+				defer func() { _ = conn.Close() }()
+				_, _ = io.WriteString(conn, tc.response)
+				return true
+			})
+			h := startHarness(t, nil, func(o *Options) { o.Network = n; o.Backends = map[string]backend.Backend{"native": implementation} })
+			c := h.client(t)
+			var live bytes.Buffer
+			c.decoder = json.NewDecoder(io.TeeReader(c.socket, &live))
+			challenge := startNativeProfile(t, c, "invalid-login", false)
+			c.success(t, protocol.Request{Op: "subscribe", Logs: true})
+			c.success(t, protocol.Request{Op: "answer", ChallengeID: challenge.ChallengeID, Secret: "fixture-password"})
+			if tc.answerCode {
+				challenge = c.event(t, "challenge", "invalid-login", "")
+				if challenge.Kind != "code" {
+					t.Fatal("missing code prompt")
+				}
+				c.success(t, protocol.Request{Op: "answer", ChallengeID: challenge.ChallengeID, Secret: "fixture-code"})
+			}
+			e := c.event(t, "state", "invalid-login", "failed")
+			if e.Code != "" || e.Detail != "invalid gateway reply" {
+				t.Errorf("unexpected failure: code=%q detail=%q", e.Code, e.Detail)
+			}
+			disk, err := os.ReadFile(filepath.Join(h.paths.Logs, "invalid-login.log"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			line := "native: " + tc.shape
+			if bytes.Count(disk, []byte(line+"\n")) != 1 || bytes.Count(live.Bytes(), []byte(`"line":"`+line+`"`)) != 1 {
+				t.Error("fixed shape missing or repeated on disk or live output")
+			}
+			if bytes.Contains(disk, []byte(sentinel)) || bytes.Contains(live.Bytes(), []byte(sentinel)) {
+				t.Error("raw gateway bytes reached disk or live output")
 			}
 		})
 	}

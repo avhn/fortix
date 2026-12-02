@@ -264,8 +264,9 @@ an abrupt termination may leave copies, so treat them as sensitive diagnostics.
 Native authentication failures use fixed diagnostics, never gateway-supplied
 error text. The reply-shape log records only HTTP status class, close flag,
 cookie count, normalized `ret`, tokeninfo class, and sorted recognized field
-names; it never includes field values or `chal_msg`. Cross-user answers are
-refused: only the initiating UID or root can answer, cancel, or trust an attempt.
+names; it never includes field values or `chal_msg`. Unparseable headers and
+unsolicited bytes before continuation log only fixed markers. Cross-user answers
+are refused: only the initiating UID or root can answer, cancel, or trust an attempt.
 Per-profile logs are bounded and redacted, but gateway metadata, usernames,
 addresses, and non-secret diagnostics can still be sensitive. Review logs
 before sharing them. Never submit passwords, real gateway details, tokens,

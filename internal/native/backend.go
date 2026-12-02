@@ -200,7 +200,23 @@ func (t *Tunnel) authenticate() (*Connection, error) {
 			return nil, err
 		}
 	}
-	return a.allocate(ctx)
+	// A successful held push must leave the human budget before allocation can block.
+	// Password and code answers already run on the ordinary authentication budget.
+	pushApproved := a.pushed && a.codes == 0
+	if pushApproved {
+		t.authenticated()
+	}
+	conn, err := a.allocate(ctx)
+	if err == nil && !pushApproved {
+		t.authenticated()
+	}
+	return conn, err
+}
+
+// authenticated reports accepted sign-in and starts the post-authentication phase.
+func (t *Tunnel) authenticated() {
+	t.emit(backend.ConnectedToGateway{})
+	t.emit(backend.Authenticated{})
 }
 
 // Activate enables packet forwarding after durable address, route and DNS application.
@@ -318,8 +334,6 @@ func (t *Tunnel) run() {
 		t.gateway = addr.Addr().Unmap()
 	}
 	t.mu.Unlock()
-	t.emit(backend.ConnectedToGateway{})
-	t.emit(backend.Authenticated{})
 	t.emit(backend.VPNAllocated{})
 	config := t.options.PPP
 	// Networking and the pump retain one snapshot, so a new PPP offer needs a retry.

@@ -190,6 +190,36 @@ type loginReply struct {
 	htmlForm        bool
 }
 
+// cookieBodySeparators distinguishes an opaque landing page from a form with an ASCII key prefix.
+// A comma form leaves ampersands in redirect queries intact; an ampersand form never does.
+func cookieBodySeparators(body []byte) string {
+	key, _, has := bytes.Cut(body, []byte("="))
+	if !has || len(key) == 0 {
+		return ""
+	}
+	for _, b := range key {
+		switch {
+		case b >= 'a' && b <= 'z', b >= 'A' && b <= 'Z', b >= '0' && b <= '9', b == '_', b == '-', b == '.':
+		default:
+			return ""
+		}
+	}
+	if bytes.ContainsRune(body, ',') {
+		return ",\r\n"
+	}
+	return "&\r\n"
+}
+
+// commaField permits ampersands only within an identifiable redirect query, not as mixed separators.
+func commaField(part, name []byte) bool {
+	amp := bytes.IndexByte(part, '&')
+	if amp < 0 {
+		return true
+	}
+	query := bytes.IndexByte(part, '?')
+	return bytes.Equal(name, []byte("redir")) && query >= 0 && query < amp
+}
+
 // parseReply recognizes complete fields without decoding literal percent or plus bytes.
 func parseReply(res *http.Response, body []byte) (loginReply, error) {
 	r := loginReply{fields: make(map[string][]byte), status: res.StatusCode, closing: res.Close}
@@ -199,12 +229,17 @@ func parseReply(res *http.Response, body []byte) (loginReply, error) {
 		return r, ErrInvalidReply
 	}
 	r.htmlForm = res.StatusCode == 401 && bytes.Contains(bytes.ToLower(body), []byte("<form"))
+	separators := ",&\r\n"
+	if r.cookie != "" {
+		separators = cookieBodySeparators(body)
+		if separators == "" {
+			return r, err
+		}
+	}
 	count := 0
 	for len(body) > 0 {
 		part := body
-		var sep byte
-		if i := bytes.IndexAny(body, ",&\r\n"); i >= 0 {
-			sep = body[i]
+		if i := bytes.IndexAny(body, separators); i >= 0 {
 			part, body = body[:i], body[i+1:]
 		} else {
 			body = nil
@@ -217,28 +252,26 @@ func parseReply(res *http.Response, body []byte) (loginReply, error) {
 			return r, ErrInvalidReply
 		}
 		if r.cookie != "" {
+			if separators[0] == ',' && !commaField(part, name) {
+				return r, ErrInvalidReply
+			}
 			switch string(name) {
-			case "redir":
-				// An ampersand in the redirect query is not a login field delimiter.
-				if sep == '&' && bytes.ContainsRune(v, '?') {
-					if end := bytes.IndexAny(body, ",\r\n"); end >= 0 {
-						body = body[end+1:]
-					} else {
-						body = nil
-					}
+			case "redir", "grp", "portal", "peer":
+				if !has {
+					return r, ErrInvalidReply
 				}
-				continue
-			case "grp", "portal", "peer":
 				continue
 			}
 			// Only auth fields matter with a cookie; the body-size limit bounds inert text.
-		} else if !r.htmlForm && (!has && r.status == 200 || has && bytes.IndexFunc(part, loginControl) >= 0) {
-			return r, ErrInvalidReply
-		}
-		if r.cookie == "" && has {
-			count++
-			if count > 64 {
+		} else {
+			if !r.htmlForm && (!has && r.status == 200 || has && bytes.IndexFunc(part, loginControl) >= 0) {
 				return r, ErrInvalidReply
+			}
+			if has {
+				count++
+				if count > 64 {
+					return r, ErrInvalidReply
+				}
 			}
 		}
 		for _, key := range loginKeys {
@@ -269,7 +302,8 @@ func parseReply(res *http.Response, body []byte) (loginReply, error) {
 func loginControl(c rune) bool { return c < 32 || c == 127 }
 
 // readCookie separates one explicit clearing cookie from usable session credentials.
-// A unique usable value is returned for cleanup even if another cookie invalidates the reply.
+// A single distinct usable value is returned for cleanup, even if duplicates invalidate the reply.
+// Multiple distinct values are ambiguous, so none is sent back.
 func readCookie(headers http.Header) (string, int, error) {
 	occurrences, usable := 0, 0
 	value := ""
@@ -287,11 +321,15 @@ func readCookie(headers http.Header) (string, int, error) {
 		}
 		if v != "" {
 			usable++
-			value = "SVPNCOOKIE=" + v
+			if usable == 1 {
+				value = v
+			} else if value != v {
+				value = ""
+			}
 		}
 	}
-	if usable != 1 {
-		value = ""
+	if value != "" {
+		value = "SVPNCOOKIE=" + value
 	}
 	if invalid || occurrences > 1 {
 		return value, usable, ErrInvalidReply
@@ -317,9 +355,10 @@ func validCookieValue(value string) bool {
 func validCookieLifetime(attrs string, empty bool) bool {
 	var haveAge, haveExpires bool
 	for attr := range strings.SplitSeq(attrs, ";") {
-		key, v, _ := strings.Cut(strings.TrimSpace(attr), "=")
+		key, v, _ := strings.Cut(attr, "=")
+		v = strings.TrimSpace(v)
 		var expired bool
-		switch strings.ToLower(key) {
+		switch strings.ToLower(strings.TrimSpace(key)) {
 		case "expires":
 			when, err := http.ParseTime(v)
 			if haveExpires || err != nil {
@@ -426,7 +465,7 @@ func (a *authAttempt) decide(stage loginStage, r loginReply) error {
 		extra--
 	}
 	a.closing = r.closing
-	if r.cookies > 0 && (extra != 0 || ret == "6") {
+	if r.cookies > 0 && (extra != 0 || hasRet && ret != "1") {
 		return ErrInvalidReply
 	}
 	if named || ret == "6" || r.htmlForm {
@@ -436,9 +475,6 @@ func (a *authAttempt) decide(stage loginStage, r loginReply) error {
 		return ErrSignInRefused
 	}
 	if r.cookies == 1 {
-		if hasRet && ret != "1" {
-			return ErrInvalidReply
-		}
 		return nil
 	}
 	if _, hasMessage := f["chal_msg"]; hasMessage {
@@ -570,6 +606,9 @@ func (a *authAttempt) continueLogin(ctx context.Context, stage loginStage, owned
 	}
 	if err = a.prepare(ctx); err != nil {
 		clear(form)
+		if errors.Is(err, ErrInvalidReply) {
+			err = &replyError{err, "stage=continuation desync"}
+		}
 	} else {
 		var res *http.Response
 		var body []byte

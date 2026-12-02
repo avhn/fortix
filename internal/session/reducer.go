@@ -302,6 +302,7 @@ func output(s State, e Event) (State, []Effect) {
 			return transition(s, Authenticating, "authenticating", authDeadline(s))
 		}
 	case backend.Authenticated:
+		// Native push approval replaces the human timer even before VPNAllocated.
 		if s.Phase == Starting || s.Phase == Authenticating {
 			return transition(s, Negotiating, "negotiating", s.Deadlines.Negotiate)
 		}

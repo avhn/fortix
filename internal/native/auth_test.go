@@ -29,10 +29,29 @@ func TestAuthDecisionMatrix(t *testing.T) {
 		{passwordStage, 200, push, "", nil},
 		{passwordStage, 200, code, "SVPNCOOKIE=; Max-Age=0", nil},
 		{passwordStage, 200, push, "SVPNCOOKIE=; Expires=Thu, 01 Jan 1970 00:00:00 GMT", nil},
+		{passwordStage, 200, code, "SVPNCOOKIE=; mAx-AgE = 0 ", nil},
+		{passwordStage, 200, push, "SVPNCOOKIE=; eXpiRes = Thu, 01 Jan 1970 00:00:00 GMT ", nil},
+		{passwordStage, 200, "", "SVPNCOOKIE=x; Max-Age = 0", ErrInvalidReply},
+		{passwordStage, 200, "", "SVPNCOOKIE=x; Max-Age = invalid", ErrInvalidReply},
+		{passwordStage, 200, "", "SVPNCOOKIE=x; Max-Age", ErrInvalidReply},
+		{passwordStage, 200, "", "SVPNCOOKIE=x; Max-Age= 20", nil},
+		{passwordStage, 200, "", "SVPNCOOKIE=x; Expires = Thu, 01 Jan 1970 00:00:00 GMT", ErrInvalidReply},
+		{passwordStage, 200, "", "SVPNCOOKIE=x; Expires = invalid", ErrInvalidReply},
+		{passwordStage, 200, "", "SVPNCOOKIE=x; Expires= Fri, 01 Jan 2100 00:00:00 GMT", nil},
 		{passwordStage, 200, code, "SVPNCOOKIE=; Max-Age=2", ErrInvalidReply},
 		{passwordStage, 200, code, "SVPNCOOKIE=x; Max-Age=0", ErrInvalidReply},
 		{passwordStage, 200, code, "SVPNCOOKIE=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=10", ErrInvalidReply},
 		{passwordStage, 200, "<html>challenge portal</html>", "SVPNCOOKIE=x", nil},
+		{passwordStage, 200, "<html>a&=b\n==\nchallenge\n</html>", "SVPNCOOKIE=x", nil},
+		{passwordStage, 200, "ret=1&redir=/portal?lang=en&tokeninfo=ftm_push&reqid=q", "SVPNCOOKIE=x", ErrInvalidReply},
+		{passwordStage, 200, "ret=1&redir=/portal?lang=en&portal=x", "SVPNCOOKIE=x", nil},
+		{passwordStage, 200, "ret=1,portal=x&peer=y", "SVPNCOOKIE=x", ErrInvalidReply},
+		{passwordStage, 200, "ret=1&portal=x,peer=y", "SVPNCOOKIE=x", ErrInvalidReply},
+		{passwordStage, 200, "ret=1,=unexpected", "SVPNCOOKIE=x", ErrInvalidReply},
+		{passwordStage, 200, "ret=1&=unexpected", "SVPNCOOKIE=x", ErrInvalidReply},
+		{passwordStage, 200, "ret=1,portal", "SVPNCOOKIE=x", ErrInvalidReply},
+		{passwordStage, 200, "ret=1&challenge", "SVPNCOOKIE=x", ErrInvalidReply},
+		{passwordStage, 200, "ret=1,portal=x\r\npeer=y", "SVPNCOOKIE=x", nil},
 		{passwordStage, 200, "ret=1,redir=/remote/hostcheck_install?auth_type=1&portal=full-access&rip=192.0.2.1&ret=0&polid=1", "SVPNCOOKIE=x", nil},
 		{passwordStage, 200, "ret=1,redir=/remote/hostcheck_install?auth_type=1&portal=full-access,challenge=form", "SVPNCOOKIE=x", ErrInvalidReply},
 		{passwordStage, 200, "ret=1&portal=full-access&peer=peer&grp=group&portal=other", "SVPNCOOKIE=x", nil},
@@ -253,6 +272,9 @@ func TestContinuationEOFAndBufferedBytes(t *testing.T) {
 			if strings.Contains(mode, "buffered") {
 				if !errors.Is(err, ErrInvalidReply) || dials.Load() != 1 || writes.Load() != 1 {
 					t.Fatal("ignored buffered bytes", err)
+				}
+				if LoginShape(err) != "stage=continuation desync" {
+					t.Fatal("missing fixed continuation diagnostic")
 				}
 			} else if !errors.Is(err, ErrCodeRejected) || dials.Load() != 2 || writes.Load() != 2 {
 				t.Fatal("did not continue via fresh TLS", err)

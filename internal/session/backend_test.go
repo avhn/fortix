@@ -178,6 +178,28 @@ func TestCodeAnswerRestoresAuthBudget(t *testing.T) {
 	}
 }
 
+// TestPushApprovalReplacesHumanTimer covers approval before allocation and a queued old deadline.
+func TestPushApprovalReplacesHumanTimer(t *testing.T) {
+	s, _ := apply(t, New("work", Options{Backend: "native", MFAMode: "push"}), Up, Starting)
+	s, _ = observe(t, s, backend.ConnectedToGateway{}, Authenticating)
+	s, _ = apply(t, s, StartPush, Authenticating)
+	old := input(s, Deadline)
+	old.TimerID = s.TimerID
+	s, effects := observe(t, s, backend.Authenticated{}, Negotiating)
+	if !slices.ContainsFunc(effects, func(e Effect) bool { return e.Kind == CancelTimer && e.TimerID == old.TimerID }) ||
+		!slices.ContainsFunc(effects, func(e Effect) bool {
+			return e.Kind == StartTimer && e.TimerID == s.TimerID && e.Duration == s.Deadlines.Negotiate
+		}) {
+		t.Fatal("approval did not replace the human timer with the negotiation timer")
+	}
+	if next, effects := Next(s, old); !reflect.DeepEqual(next, s) || len(effects) != 0 {
+		t.Fatal("old push deadline interrupted negotiation")
+	}
+	if next, effects := observe(t, s, backend.VPNAllocated{}, Negotiating); !reflect.DeepEqual(next, s) || len(effects) != 0 {
+		t.Fatal("allocation reset the negotiation budget")
+	}
+}
+
 // TestTrustDoesNotRefillSpentPermit checks both sides of trust before or after a push.
 func TestTrustDoesNotRefillSpentPermit(t *testing.T) {
 	for _, spend := range []bool{true, false} {

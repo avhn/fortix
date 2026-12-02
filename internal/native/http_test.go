@@ -656,26 +656,41 @@ func TestCookieOwnedBeforeAllocation(t *testing.T) {
 // TestRejectedLoginLogsOut verifies cleanup with a usable cookie even when login fails.
 func TestRejectedLoginLogsOut(t *testing.T) {
 	for _, tc := range []struct {
-		name, body string
-		status     int
-		want       error
+		name, body  string
+		status      int
+		want        error
+		cookies     []string
+		wantLogouts int32
 	}{
-		{"challenge with cookie", "ret=1&chal_msg=fixture", 200, ErrInvalidReply},
-		{"duplicate auth field", "ret=1&ret=1", 200, ErrInvalidReply},
-		{"oversized", strings.Repeat("x", maxLoginBody+1), 200, ErrInvalidReply},
-		{"refused", "", 403, ErrSignInRefused},
+		{"challenge with cookie", "ret=1&chal_msg=fixture", 200, ErrInvalidReply, nil, 1},
+		{"ambiguous comma form", "ret=1,portal=x&peer=y", 200, ErrInvalidReply, nil, 1},
+		{"ampersand form with auth fields", "ret=1&redir=/portal?lang=en&tokeninfo=ftm_push&reqid=q", 200, ErrInvalidReply, nil, 1},
+		{"duplicate auth field", "ret=1&ret=1", 200, ErrInvalidReply, nil, 1},
+		{"oversized", strings.Repeat("x", maxLoginBody+1), 200, ErrInvalidReply, nil, 1},
+		{"refused", "", 403, ErrSignInRefused, nil, 1},
+		{"duplicate equal cookie", "", 200, ErrInvalidReply, []string{"SVPNCOOKIE=fixture; Secure", "SVPNCOOKIE=fixture; Path=/"}, 1},
+		{"distinct usable cookies", "", 200, ErrInvalidReply, []string{"SVPNCOOKIE=fixture", "SVPNCOOKIE=other", "SVPNCOOKIE=fixture"}, 0},
+		{"expired cookie", "", 200, ErrInvalidReply, []string{"SVPNCOOKIE=fixture; Max-Age = 0"}, 0},
+		{"malformed expiry", "", 200, ErrInvalidReply, []string{"SVPNCOOKIE=fixture; Expires = invalid"}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var loggedOut atomic.Int32
 			_, opts := fakeGateway(t, func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/remote/logincheck":
-					w.Header().Set("Set-Cookie", "SVPNCOOKIE=fixture")
+					cookies := tc.cookies
+					if cookies == nil {
+						cookies = []string{"SVPNCOOKIE=fixture"}
+					}
+					for _, cookie := range cookies {
+						w.Header().Add("Set-Cookie", cookie)
+					}
 					w.WriteHeader(tc.status)
 					_, _ = io.WriteString(w, tc.body)
 				case "/remote/logout":
-					if r.Method == http.MethodGet && r.Header.Get("Cookie") == "SVPNCOOKIE=fixture" {
-						loggedOut.Add(1)
+					loggedOut.Add(1)
+					if r.Method != http.MethodGet || r.Header.Get("Cookie") != "SVPNCOOKIE=fixture" {
+						t.Error("logout used the wrong method or cookie")
 					}
 				default:
 					t.Error("allocated after rejected login")
@@ -685,7 +700,7 @@ func TestRejectedLoginLogsOut(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := c.Login(t.Context(), loginCredentials()); !errors.Is(err, tc.want) || loggedOut.Load() != 1 {
+			if _, err := c.Login(t.Context(), loginCredentials()); !errors.Is(err, tc.want) || loggedOut.Load() != tc.wantLogouts {
 				t.Fatalf("rejected login: error=%v, logout count=%d", err, loggedOut.Load())
 			}
 		})

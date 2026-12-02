@@ -329,7 +329,7 @@ func (w *wireHTTP) postLogin(ctx context.Context, body []byte, readBudget time.D
 		return res, nil, &loginReadTimeout{err}
 	}
 	if errors.Is(err, ErrInvalidReply) {
-		var shape string
+		shape := "headers=unavailable"
 		if res != nil {
 			r, _ := parseReply(res, nil)
 			shape = r.shape()

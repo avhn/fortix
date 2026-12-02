@@ -116,19 +116,31 @@ and `ajax=1`. A continuation posts `username`, `realm`, `reqid`, and any `polid`
 empty `code2`, and `magic` for a typed code. Redirects are not followed and
 credentials are never replayed through another backend.
 
-Success requires HTTP 200, one usable `SVPNCOOKIE` with no duplicate cookies of
-that name, and no `tokeninfo`, `reqid`, `magic`, `polid`, `chal_msg`, or `challenge`
-fields. `ret` may be absent or appear once with value `1`. Other fields and HTML
-landing content are inert within the body-size limit, and query parameters inside
-`redir` are not login fields. A uniquely usable cookie received in a rejected
-reply is owned for best-effort logout, not used to allocate a tunnel. Without a
-session cookie, explicit rejection maps to password, code, or push errors, and
-valid challenge fields permit only the matching continuation. Malformed or
-unsupported shapes fail closed. Push is sent at most once per explicit connect
-and is not automatically retried. At most two code submissions are made per
-attempt. Continuation reuses the authenticated socket, or opens a fresh verified
-TLS connection to the recorded peer before its first write. A failed write is
-never replayed. No login cookie or reply body is logged.
+Success requires HTTP 200 and one usable `SVPNCOOKIE` with no duplicate cookies
+of that name. Expired or malformed cookies are not usable. For a reply carrying a
+usable cookie, the body-size limit still applies, but a body that does not start
+with an ASCII `key=` pair (including HTML landing content) is opaque. In comma
+forms, commas and line breaks delimit fields; ampersands inside `redir` queries
+are inert. Without commas, ampersands and line breaks delimit fields, including
+any fields after `redir`. Mixed or ambiguous separators, empty field names, and
+bare known keys reject either form. Top-level `tokeninfo`, `reqid`, `magic`,
+`polid`, `chal_msg`, and `challenge` fields reject a cookie-bearing reply; `ret`
+may be absent or appear once with value `1`. Other field values are inert.
+
+A rejected reply with one distinct usable cookie value gets one best-effort
+logout, even if that value was repeated. No logout is attempted if multiple
+distinct usable values make the session ambiguous. A rejected reply never
+allocates a tunnel. Without a usable cookie, explicit rejection maps to password,
+code, or push errors, and valid challenge fields permit only the matching
+continuation. Malformed or unsupported shapes fail closed.
+
+Push is sent at most once per explicit connect and is not automatically retried.
+An accepted push cookie ends the human approval wait and starts the negotiation
+budget before allocation. At most two code submissions are made per attempt.
+Continuation reuses the login socket, or opens a fresh verified TLS connection
+to the recorded peer before its first write. Unsolicited bytes before a
+continuation are an invalid gateway reply. A failed write is never replayed.
+No login cookie or reply body is logged.
 
 Fixed user-visible failures include `authentication rejected`, `second-factor
 code rejected`, `push not approved; reconnect in prompt mode to enter a code`,

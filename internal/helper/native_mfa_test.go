@@ -144,6 +144,7 @@ func TestNativeHelperPushAndCodeLifecycle(t *testing.T) {
 		steps                    []mfaPOST
 		cancel, loss, checkOwner bool
 	}{
+		{name: "password-only", mode: "none"},
 		{name: "push-approved", mode: "push", firstReply: pushChallenge, steps: []mfaPOST{pushApproved}},
 		{name: "push-denied-code", mode: "push", firstReply: pushChallenge, steps: []mfaPOST{pushDenied, newCode}},
 		{name: "wrong-code-replaced", mode: "prompt", firstReply: pushChallenge + ",magic=" + mfaMagicA, steps: []mfaPOST{wrongCode, newCode}},
@@ -156,15 +157,30 @@ func TestNativeHelperPushAndCodeLifecycle(t *testing.T) {
 			password := mfaPOST{"password", tc.firstReply, url.Values{"username": {"jane.doe"}, "realm": {""}, "credential": {mfaPassword}, "ajax": {"1"}}}
 			g := &mfaGateway{t: t, script: append([]mfaPOST{password}, tc.steps...), push: make(chan struct{}), approve: make(chan struct{})}
 			n := &assemblyNetwork{drop: tc.loss}
-			implementation, _ := assemblyBackendWithGateway(t, n, "", g.handle)
+			allocating, allocated := make(chan struct{}), make(chan struct{})
+			implementation, _ := assemblyBackendWithGateway(t, n, "", func(w http.ResponseWriter, r *http.Request) bool {
+				if g.handle(w, r) {
+					return true
+				}
+				if r.URL.Path == "/remote/index" {
+					close(allocating)
+					select {
+					case <-allocated:
+					case <-r.Context().Done():
+					}
+				}
+				return false
+			})
 			h := startHarness(t, nil, func(o *Options) {
 				o.Network = n
 				o.Backends = map[string]backend.Backend{"native": implementation}
 				o.Deadlines.Human = 5 * time.Second
 			})
-			// Release a held HTTP handler even if an assertion fails before approval.
+			// Release held HTTP handlers even if an assertion fails before approval or allocation.
 			releasePush := sync.OnceFunc(func() { close(g.approve) })
+			releaseAllocation := sync.OnceFunc(func() { close(allocated) })
 			t.Cleanup(releasePush)
+			t.Cleanup(releaseAllocation)
 			c := h.client(t)
 			var wire bytes.Buffer
 			c.decoder = json.NewDecoder(io.TeeReader(c.socket, &wire))
@@ -217,6 +233,19 @@ func TestNativeHelperPushAndCodeLifecycle(t *testing.T) {
 				c.success(t, protocol.Request{Op: "cancel", ChallengeID: challenge.ChallengeID})
 				state, detail = session.Failed, "connection cancelled"
 			default:
+				select {
+				case <-allocating:
+				case <-time.After(5 * time.Second):
+					t.Fatal("fake gateway did not receive allocation request")
+				}
+				if tc.steps != nil && tc.steps[len(tc.steps)-1].kind == "push" {
+					// Do not finish allocation until the actor has left the held push phase.
+					awaitMFAEvent(t, c, "state", "negotiating", "")
+					checkMFAStatus(t, c, session.Negotiating)
+				} else {
+					checkMFAStatus(t, c, session.Authenticating)
+				}
+				releaseAllocation()
 				awaitMFAEvent(t, c, "state", "connected", "")
 				checkMFAStatus(t, c, session.Connected)
 				if tc.loss {
