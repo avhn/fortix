@@ -715,15 +715,19 @@ func (p *pendingUp) follow(e protocol.Event) (bool, error) {
 }
 
 // applySnapshot resolves ownership or a lost queue from the status after up.
-// A late certificate from the stopping generation cannot establish ownership.
+// An initiated successor is authoritative even if neither snapshot saw the predecessor stopping.
 func (p *pendingUp) applySnapshot(s statusEntry) error {
-	if p.queue == confirmedQueue {
-		if s.Attempt == p.attempt+1 && s.Initiated {
-			*p = pendingUp{attempt: s.Attempt, owned: true}
-		} else if s.Attempt != p.attempt || queueStopped(s.State, s.Detail, s.Wanted) {
+	switch {
+	case s.Attempt > p.attempt:
+		if !s.Initiated {
 			return fmt.Errorf("queued start did not proceed (%s %q)", s.State, s.Detail)
 		}
-	} else if s.Attempt == p.attempt {
+		*p = pendingUp{attempt: s.Attempt, owned: true}
+	case p.queue == confirmedQueue:
+		if s.Attempt != p.attempt || queueStopped(s.State, s.Detail, s.Wanted) {
+			return fmt.Errorf("queued start did not proceed (%s %q)", s.State, s.Detail)
+		}
+	case s.Attempt == p.attempt:
 		switch s.State {
 		case "stopping":
 			if queueStopped(s.State, s.Detail, s.Wanted) {

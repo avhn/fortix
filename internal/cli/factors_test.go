@@ -102,6 +102,9 @@ func TestCLIQueuedUpGenerations(t *testing.T) {
 	failed.Detail = "network cleanup failed"
 	oldStart := started
 	oldStart.Attempt = 4
+	oldConnected := protocol.Event{Type: "state", Profile: "work", Attempt: 4, State: "connected"}
+	nextPassword := next
+	nextPassword.Kind = "password"
 	for _, tc := range []struct {
 		name           string
 		before, after  statusEntry
@@ -112,6 +115,8 @@ func TestCLIQueuedUpGenerations(t *testing.T) {
 		{name: "matching start", events: []protocol.Event{stopping, oldStart, old, next, started, next}, wantSuccess: true},
 		{name: "stopped after preflight", before: statusEntry{Attempt: 4, State: "connected"}, events: []protocol.Event{cancelled, old, stopping, started, next}, wantSuccess: true},
 		{name: "authoritative successor", after: statusEntry{Attempt: 5, State: "waiting_code", Wanted: true, Initiated: true}, events: []protocol.Event{old, next}, wantSuccess: true},
+		{name: "both snapshots miss the stop", before: statusEntry{Attempt: 4, State: "connected"}, after: statusEntry{Attempt: 5, State: "waiting_password", Wanted: true, Initiated: true}, events: []protocol.Event{old, nextPassword, oldConnected}, wantSuccess: true},
+		{name: "both snapshots miss a foreign stop", before: statusEntry{Attempt: 4, State: "connected"}, after: statusEntry{Attempt: 5, State: "waiting_password", Wanted: true}, events: []protocol.Event{old, nextPassword, oldConnected}, wantDiagnostic: "queued start did not proceed"},
 		{name: "foreign successor", events: []protocol.Event{stopping, foreign, next}, wantDiagnostic: "queued start was superseded"},
 		{name: "foreign snapshot", after: statusEntry{Attempt: 5, State: "waiting_code", Wanted: true}, events: []protocol.Event{next}, wantDiagnostic: "queued start did not proceed"},
 		{name: "cancelled", events: []protocol.Event{stopping, old, cancelled, started, next}, wantDiagnostic: "queued start did not proceed"},
