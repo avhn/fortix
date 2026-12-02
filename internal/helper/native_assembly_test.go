@@ -249,8 +249,17 @@ func simulatePPP(conn net.Conn, reader io.Reader, n *assemblyNetwork) {
 // mode stalls setup or returns a typed login failure without host network mutation.
 func assemblyBackend(t *testing.T, n *assemblyNetwork, mode string) (backend.Backend, <-chan struct{}) {
 	t.Helper()
+	return assemblyBackendWithGateway(t, n, mode, nil)
+}
+
+// assemblyBackendWithGateway lets a test handle requests before the default TLS and PPP fixture.
+func assemblyBackendWithGateway(t *testing.T, n *assemblyNetwork, mode string, handle func(http.ResponseWriter, *http.Request) bool) (backend.Backend, <-chan struct{}) {
+	t.Helper()
 	entered := make(chan struct{}, 1)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if handle != nil && handle(w, r) {
+			return
+		}
 		switch r.URL.Path {
 		case "/remote/logincheck":
 			if err := r.ParseForm(); err != nil {

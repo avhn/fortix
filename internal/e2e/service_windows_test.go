@@ -112,13 +112,14 @@ func call(t *testing.T, ctx context.Context, c *client.Client, request protocol.
 	}
 }
 
-// bringUp answers only password challenges and pins the independently measured fake certificate.
-func bringUp(t *testing.T, ctx context.Context, c *client.Client, fingerprint string, requireTrust bool) {
+// bringUp answers expected factors, pins the independently measured certificate and returns the connected attempt.
+func bringUp(t *testing.T, ctx context.Context, c *client.Client, fingerprint string, requireTrust, mfa bool) uint64 {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	call(t, ctx, c, protocol.Request{Op: "up", Profile: profileID})
 	trusted := false
+	var pushAttempt, codeAttempt uint64
 	for {
 		select {
 		case <-ctx.Done():
@@ -138,19 +139,33 @@ func bringUp(t *testing.T, ctx context.Context, c *client.Client, fingerprint st
 				call(t, ctx, c, protocol.Request{Op: "trust", Profile: profileID, Digest: event.Digest})
 				trusted = true
 			case "challenge":
-				if event.Kind != "password" {
-					t.Fatalf("unexpected challenge kind: %s", event.Kind)
+				secret := "fixture-password"
+				switch {
+				case event.Kind == "password" && pushAttempt == 0:
+				case event.Kind == "code" && mfa && pushAttempt == event.Attempt && codeAttempt == 0 && event.Prompt == "Enter your second-factor code":
+					secret, codeAttempt = installedMFACode, event.Attempt
+				default:
+					t.Fatalf("unexpected challenge kind or order: %s", event.Kind)
 				}
-				call(t, ctx, c, protocol.Request{Op: "answer", ChallengeID: event.ChallengeID, Secret: "fixture-password"})
+				call(t, ctx, c, protocol.Request{Op: "answer", ChallengeID: event.ChallengeID, Secret: secret})
 			case "state":
 				if event.State == "failed" {
 					t.Fatalf("VPN failed: %s: %s", event.Code, event.Detail)
+				}
+				if event.State == "authenticating" && event.Detail == "waiting for push approval" {
+					if !mfa || pushAttempt != 0 {
+						t.Fatal("unexpected push approval wait")
+					}
+					pushAttempt = event.Attempt
 				}
 				if event.State == "connected" {
 					if requireTrust && !trusted {
 						t.Fatal("initial connection bypassed certificate trust operation")
 					}
-					return
+					if mfa && (codeAttempt == 0 || codeAttempt != event.Attempt) {
+						t.Fatal("connected without the fallback code for this attempt")
+					}
+					return event.Attempt
 				}
 			}
 		}
@@ -225,14 +240,6 @@ func TestInstalledService(t *testing.T) {
 	defer cancel()
 	waitNetwork(t, ctx, false)
 	server, fingerprint := fakeGateway(t)
-	host, portText, err := net.SplitHostPort(server.Listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	port, err := strconv.Atoi(portText)
-	if err != nil {
-		t.Fatal(err)
-	}
 	c := dialService(t, ctx)
 	t.Cleanup(func() {
 		if c != nil {
@@ -244,25 +251,94 @@ func TestInstalledService(t *testing.T) {
 			_ = c.Close()
 		}
 	})
-	p := profile.Profile{SchemaVersion: 1, ID: profileID, Name: "Windows integration fixture", Backend: "native", Gateway: profile.Gateway{Host: host, Port: port}, Username: "fixture-user", MFA: profile.MFA{Mode: "none"}, Routes: profile.Routes{Mode: "custom", Include: []string{"203.0.113.0/24"}}, DNS: profile.DNS{Mode: "split", Domains: []string{"example.test"}}}
-	p.ApplyDefaults()
-	data, err := json.Marshal(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	call(t, ctx, c, protocol.Request{Op: "profile.put", ProfileJSON: data})
+	putServiceProfile(t, ctx, c, server.Listener.Addr(), "none")
 	call(t, ctx, c, protocol.Request{Op: "subscribe"})
-	bringUp(t, ctx, c, fingerprint, true)
+	bringUp(t, ctx, c, fingerprint, true, false)
 	waitNetwork(t, ctx, true)
 	call(t, ctx, c, protocol.Request{Op: "down", Profile: profileID})
 	waitNetwork(t, ctx, false)
-	bringUp(t, ctx, c, fingerprint, false)
+	bringUp(t, ctx, c, fingerprint, false, false)
 	waitNetwork(t, ctx, true)
 	crashService(t, ctx)
 	_ = c.Close()
 	c = nil
 	c = dialService(t, ctx)
 	waitNetwork(t, ctx, false)
+}
+
+// putServiceProfile provisions the disposable profile with the selected native MFA mode.
+func putServiceProfile(t *testing.T, ctx context.Context, c *client.Client, address net.Addr, mode string) {
+	t.Helper()
+	endpoint, ok := address.(*net.TCPAddr)
+	if !ok {
+		t.Fatal("fake gateway did not bind a TCP endpoint")
+	}
+	p := profile.Profile{SchemaVersion: 1, ID: profileID, Name: "Windows integration fixture", Backend: "native", Gateway: profile.Gateway{Host: endpoint.IP.String(), Port: endpoint.Port}, Username: "fixture-user", MFA: profile.MFA{Mode: mode}, Routes: profile.Routes{Mode: "custom", Include: []string{"203.0.113.0/24"}}, DNS: profile.DNS{Mode: "split", Domains: []string{"example.test"}}}
+	p.ApplyDefaults()
+	data, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call(t, ctx, c, protocol.Request{Op: "profile.put", ProfileJSON: data})
+}
+
+// TestInstalledServiceNativeMFA exercises native push and the fallback code over the
+// real installed pipe. Like TestInstalledService, it requires a disposable Windows host.
+func TestInstalledServiceNativeMFA(t *testing.T) {
+	if os.Getenv("FORTIX_E2E") != "1" {
+		t.Skip("set FORTIX_E2E=1 on a disposable Windows host with the helper installed")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	waitNetwork(t, ctx, false)
+	server, fingerprint, loginCount := fakeMFAGateway(t)
+	c := dialService(t, ctx)
+	t.Cleanup(func() { _ = c.Close() })
+	putServiceProfile(t, ctx, c, server.Listener.Addr(), "push")
+	cleaned := false
+	t.Cleanup(func() {
+		if !cleaned {
+			cleanup, stop := context.WithTimeout(context.Background(), 20*time.Second)
+			defer stop()
+			if err := c.Call(cleanup, protocol.Request{Op: "down", Profile: profileID}, nil); err != nil {
+				t.Errorf("cleanup down: %v", err)
+			}
+		}
+	})
+	call(t, ctx, c, protocol.Request{Op: "subscribe"})
+	attempt := bringUp(t, ctx, c, fingerprint, false, true)
+	waitNetwork(t, ctx, true)
+	call(t, ctx, c, protocol.Request{Op: "down", Profile: profileID})
+	waitServiceDisconnect(t, ctx, c, attempt)
+	waitNetwork(t, ctx, false)
+	cleaned = true
+	if got := loginCount(); got != 3 {
+		t.Errorf("login requests = %d, want one password, one push and one code", got)
+	}
+}
+
+// waitServiceDisconnect uses the attempt's terminal event as the cleanup barrier.
+func waitServiceDisconnect(t *testing.T, ctx context.Context, c *client.Client, attempt uint64) {
+	t.Helper()
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatal("native MFA attempt did not finish cleanup before deadline")
+		case event, ok := <-c.Events():
+			if !ok {
+				t.Fatalf("helper events closed: %v", c.Err())
+			}
+			if event.Profile != profileID {
+				continue
+			}
+			if event.Attempt != attempt || event.State == "failed" || event.Type == "challenge" {
+				t.Fatalf("unexpected event while disconnecting: attempt=%d, state=%s, type=%s", event.Attempt, event.State, event.Type)
+			}
+			if event.State == "disconnected" && !event.CleanupPending {
+				return
+			}
+		}
+	}
 }
 
 // TestNetworkSnapshotAssertions rejects wrong interface identities, unowned DNS and residual resources.
