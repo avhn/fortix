@@ -56,14 +56,19 @@ Backend selection is limited to `native` or `openfortivpn`; it cannot select an
 arbitrary executable. Native supports password and standard FortiToken push/code
 continuations without silent backend fallback. Its HTTP headers/bodies, XML, TLS
 frames, and PPP negotiation are bounded; redirects and server error bodies are
-not replayed or exposed as diagnostics. Login success requires HTTP 200 and
-exactly one usable `SVPNCOOKIE` without duplicate cookies of that name. Native
-scans the whole bounded reply body at commas, ampersands, CR, and LF, trimming
-ASCII whitespace and one leading UTF-8 BOM from each segment. Auth fields
-and a bare `challenge` segment reject the reply, except that one `ret=1` is
-allowed. Other segments are inert. Rejection never allocates a tunnel; a single
-distinct usable cookie is retained only for best-effort `GET /remote/logout`,
-and no cookie is sent back if the usable values disagree.
+not replayed or exposed as diagnostics. Every `Content-Encoding` token in a
+bounded HTTP response must be `identity`, matched case-insensitively after
+trimming HTTP whitespace. Login success requires HTTP 200 and exactly one
+usable `SVPNCOOKIE` in the headers, with no duplicates or `SVPNCOOKIE` trailers.
+For cookie-bearing replies, Native scans the whole bounded body at commas,
+ampersands, CR, and LF, trimming ASCII whitespace and any leading UTF-8 BOMs
+from each segment. Auth keys are matched case-insensitively after trimming ASCII
+whitespace around the key. Auth fields and a bare `challenge` segment reject
+the reply, except that one `ret` with value exactly `1` after segment trimming
+is allowed. Other segments are inert. Rejection never allocates a tunnel.
+Among parsed headers and trailers, a single distinct usable cookie is retained
+only for one best-effort `GET /remote/logout`, and no cookie is sent back if the
+usable values disagree.
 The native protocol is described in [protocol](protocol.md).
 
 For the optional backend, the helper constructs the openfortivpn argument list itself and executes it

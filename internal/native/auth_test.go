@@ -22,6 +22,9 @@ const (
 	crlfDenial            = "\r\nret=0,chal_msg=Denied"
 	spacePush             = " ret=2,tokeninfo=ftm_push,reqid=q"
 	bomDenial             = "\xEF\xBB\xBFret=0"
+	spacedKeyDenial       = "ret = 0"
+	repeatedBOMDenial     = "\xEF\xBB\xBF\xEF\xBB\xBFret=0"
+	mixedCasePush         = "RET=0,TokenInfo=ftm_push"
 )
 
 // TestAuthDecisionMatrix pins stage-specific failures and valid continuation shapes.
@@ -84,7 +87,12 @@ func TestAuthDecisionMatrix(t *testing.T) {
 		{passwordStage, 200, "<html><body data-options='" + strings.Repeat("&class=fixture", 65) + "'></body></html>", "", ErrInvalidReply},
 		{passwordStage, 200, "ret=1,chal_msg=fixture", "SVPNCOOKIE=x", ErrInvalidReply},
 		{passwordStage, 200, "ret=1&ret=1", "SVPNCOOKIE=x", ErrInvalidReply},
-		{passwordStage, 200, " ,\t\xEF\xBB\xBF ret=1 \v\f&peer=bXk=&Ret=0&ret =0", "SVPNCOOKIE=x", nil},
+		{passwordStage, 200, " ,\t\xEF\xBB\xBF \xEF\xBB\xBF ReT \t=1 \v\f&peer=bXk=", "SVPNCOOKIE=x", nil},
+		{passwordStage, 200, "ret=1&ReT =1", "SVPNCOOKIE=x", ErrInvalidReply},
+		{passwordStage, 200, "ret=1&ChAlLeNgE", "SVPNCOOKIE=x", ErrInvalidReply},
+		{passwordStage, 200, spacedKeyDenial, "", ErrInvalidReply},
+		{passwordStage, 200, repeatedBOMDenial, "", ErrInvalidReply},
+		{passwordStage, 200, mixedCasePush, "", ErrInvalidReply},
 		{passwordStage, 200, " \xEF\xBB\xBF ret=0", "", ErrAuthentication},
 		{passwordStage, 200, "ret=1\r \xEF\xBB\xBF challenge \t", "SVPNCOOKIE=x", ErrInvalidReply},
 		{passwordStage, 200, "ret=1\n\t\xEF\xBB\xBF  ret=1 ", "SVPNCOOKIE=x", ErrInvalidReply},
@@ -93,7 +101,12 @@ func TestAuthDecisionMatrix(t *testing.T) {
 		{passwordStage, 200, "ret=0&=unexpected", "", ErrInvalidReply},
 		{passwordStage, 200, "ret=0&chal_msg=fixture", "", ErrAuthentication},
 		{passwordStage, 302, "", "", ErrSignInRefused},
+		{passwordStage, 401, "chal_msg=<format>", "", ErrSignInRefused},
+		{passwordStage, 401, "chal_msg=<forms>&message=<form", "", ErrSignInRefused},
 		{passwordStage, 401, "<form>", "", &UnsupportedMFA{}},
+		{passwordStage, 401, "<FoRm\taction=/remote/logincheck>", "", &UnsupportedMFA{}},
+		{passwordStage, 401, "<form/>", "", &UnsupportedMFA{}},
+		{passwordStage, 401, "<form action=/remote/logincheck>", "", &UnsupportedMFA{}},
 		{passwordStage, 200, "ret=6", "", &UnsupportedMFA{}},
 		{passwordStage, 200, "tokeninfo=ftm_push_extra", "", &UnsupportedMFA{}},
 		{passwordStage, 200, "ret=1", "", ErrInvalidReply},
@@ -159,6 +172,9 @@ func FuzzLoginReply(f *testing.F) {
 	f.Add(redirectWithChallenge, "SVPNCOOKIE=x")
 	f.Add(redirectWithDenial, "SVPNCOOKIE=x")
 	f.Add(bomDenial, "SVPNCOOKIE=x")
+	f.Add(spacedKeyDenial, "SVPNCOOKIE=x")
+	f.Add(repeatedBOMDenial, "SVPNCOOKIE=x")
+	f.Add(mixedCasePush, "SVPNCOOKIE=x")
 	f.Fuzz(func(t *testing.T, body, cookie string) {
 		if len(cookie) > maxHTTPHeader {
 			return
@@ -172,11 +188,25 @@ func FuzzLoginReply(f *testing.F) {
 		}
 		conflict := false
 		if r.cookie != "" {
-			const space = " \t\v\f\r\n"
+			const space, bom = " \t\v\f\r\n", "\xEF\xBB\xBF"
+			var seenRet bool
 			for part := range strings.FieldsFuncSeq(body, func(c rune) bool { return strings.ContainsRune(",&\r\n", c) }) {
-				part = strings.Trim(strings.TrimPrefix(strings.Trim(part, space), "\xEF\xBB\xBF"), space)
-				if part == "ret=0" || strings.HasPrefix(part, "tokeninfo=") {
+				part = strings.Trim(part, space)
+				for strings.HasPrefix(part, bom) {
+					part = strings.Trim(strings.TrimPrefix(part, bom), space)
+				}
+				key, value, hasValue := strings.Cut(part, "=")
+				key = strings.ToLower(strings.Trim(key, space))
+				switch key {
+				case "challenge":
 					conflict = true
+				case "tokeninfo", "reqid", "magic", "polid", "chal_msg":
+					conflict = hasValue
+				case "ret":
+					conflict = hasValue && (value != "1" || seenRet)
+					seenRet = seenRet || hasValue
+				}
+				if conflict {
 					break
 				}
 			}

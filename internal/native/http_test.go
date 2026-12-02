@@ -125,6 +125,7 @@ func testGatewaySequence(t *testing.T, closeAllocation bool) {
 				t.Error("incorrect login form")
 			}
 			w.Header().Set("Set-Cookie", "SVPNCOOKIE=fixture-token; Secure; HttpOnly")
+			w.Header().Set("Content-Encoding", "Identity")
 			_, _ = io.WriteString(w, "ret=1")
 			return
 		}
@@ -302,6 +303,35 @@ func TestHTTPFailures(t *testing.T) {
 	}
 }
 
+// TestBoundedResponseContentEncoding checks all coding tokens on a non-login response.
+func TestBoundedResponseContentEncoding(t *testing.T) {
+	for _, tc := range []struct {
+		name, fields, trailer string
+		want                  error
+	}{
+		{"absent", "", "", nil},
+		{"all identity", "Content-Encoding: Identity,\tIDENTITY\r\nContent-Encoding: identity\r\n", "", nil},
+		{"second field", "Content-Encoding: identity\r\nContent-Encoding: gzip\r\n", "", ErrInvalidReply},
+		{"second token", "Content-Encoding: identity, gzip\r\n", "", ErrInvalidReply},
+		{"empty field", "Content-Encoding:\r\n", "", ErrInvalidReply},
+		{"empty token", "Content-Encoding: identity,\r\n", "", ErrInvalidReply},
+		{"trailer", "Content-Encoding: identity\r\n", "Content-Encoding: gzip\r\n", ErrInvalidReply},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			framing := "Content-Length: 2\r\n\r\nok"
+			if tc.trailer != "" {
+				framing = "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n" + tc.trailer + "\r\n"
+			}
+			data := "HTTP/1.1 200 OK\r\n" + tc.fields + framing
+			wire := wireHTTP{reader: bufio.NewReader(strings.NewReader(data))}
+			_, body, err := wire.reply(t.Context(), "/remote/fortisslvpn_xml", MaxConfigBytes)
+			if !errors.Is(err, tc.want) || tc.want == nil && string(body) != "ok" || tc.want != nil && body != nil {
+				t.Fatalf("unexpected bounded reply: %v, body length=%d", err, len(body))
+			}
+		})
+	}
+}
+
 // TestTunnelDenial verifies HTTP tunnel rejection is detected by the first frame read.
 func TestTunnelDenial(t *testing.T) {
 	_, options := fakeGateway(t, func(w http.ResponseWriter, r *http.Request) {
@@ -436,12 +466,12 @@ func TestCookieParsing(t *testing.T) {
 		{"SVPNCOOKIE=SECRET\\escape"}, {"SVPNCOOKIE=SECRET\x7f"},
 	} {
 		header := http.Header{"Set-Cookie": values}
-		if value, _, err := readCookie(header); value != "" || !errors.Is(err, ErrInvalidReply) {
+		if value, _, err := readCookie(&http.Response{Header: header}); value != "" || !errors.Is(err, ErrInvalidReply) {
 			t.Fatalf("cookie rejection: %v", err)
 		}
 	}
 	header := http.Header{"Set-Cookie": {"other=irrelevant", "SVPNCOOKIE=abc+/=; Secure"}}
-	if value, _, err := readCookie(header); err != nil || value != "SVPNCOOKIE=abc+/=" {
+	if value, _, err := readCookie(&http.Response{Header: header}); err != nil || value != "SVPNCOOKIE=abc+/=" {
 		t.Fatal("valid cookie rejected")
 	}
 }
@@ -668,6 +698,9 @@ func TestRejectedLoginLogsOut(t *testing.T) {
 		{"denial after CRLF", crlfDenial, 200, ErrInvalidReply, nil, 1},
 		{"push challenge after space", spacePush, 200, ErrInvalidReply, nil, 1},
 		{"denial after BOM", bomDenial, 200, ErrInvalidReply, nil, 1},
+		{"denial with spaced key", spacedKeyDenial, 200, ErrInvalidReply, nil, 1},
+		{"denial after repeated BOMs", repeatedBOMDenial, 200, ErrInvalidReply, nil, 1},
+		{"mixed-case auth keys", mixedCasePush, 200, ErrInvalidReply, nil, 1},
 		{"bare challenge in HTML", "<html>a&=b\n==\nchallenge\n</html>", 200, ErrInvalidReply, nil, 1},
 		{"duplicate auth field", "ret=1&ret=1", 200, ErrInvalidReply, nil, 1},
 		{"oversized", strings.Repeat("x", maxLoginBody+1), 200, ErrInvalidReply, nil, 1},
@@ -711,6 +744,73 @@ func TestRejectedLoginLogsOut(t *testing.T) {
 	}
 }
 
+// TestRejectedLoginMetadata verifies coding and chunked trailer rejection, logout ownership,
+// and value-free diagnostics on the wire path.
+func TestRejectedLoginMetadata(t *testing.T) {
+	const cookie = "SVPNCOOKIE=fixture"
+	for _, tc := range []struct {
+		name, header, trailer string
+		codings               []string
+		wantCookies           int
+		wantLogouts           int32
+	}{
+		{"second coding field", cookie, "", []string{"identity", "gzip"}, 1, 1},
+		{"second coding token", cookie, "", []string{"identity, gzip"}, 1, 1},
+		{"identical trailer", cookie, cookie + "; Secure", nil, 2, 1},
+		{"distinct trailer", cookie, "SVPNCOOKIE=other", nil, 2, 0},
+		{"trailer only", "", cookie, nil, 1, 1},
+		{"clearing trailer only", "", "SVPNCOOKIE=; Max-Age=0", nil, 0, 0},
+		{"unsupported coding with distinct trailer", cookie, "SVPNCOOKIE=other", []string{"gzip"}, 2, 0},
+		{"unsupported coding with trailer only", "", cookie, []string{"gzip"}, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var loggedOut atomic.Int32
+			_, opts := fakeGateway(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/remote/logincheck":
+					if tc.header != "" {
+						w.Header().Set("Set-Cookie", tc.header)
+					}
+					for _, coding := range tc.codings {
+						w.Header().Add("Content-Encoding", coding)
+					}
+					if tc.trailer != "" {
+						w.(http.Flusher).Flush() // Force chunked framing before adding the trailer.
+						w.Header().Set(http.TrailerPrefix+"Set-Cookie", tc.trailer)
+					}
+					_, _ = io.WriteString(w, "ret=1,message=PRIVATE")
+				case "/remote/logout":
+					loggedOut.Add(1)
+					if r.Method != http.MethodGet || r.Header.Get("Cookie") != cookie {
+						t.Error("logout used the wrong method or cookie")
+					}
+				default:
+					t.Error("allocated after rejected login")
+				}
+			})
+			c, err := NewClient(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn, err := c.Login(t.Context(), loginCredentials())
+			if conn != nil {
+				_ = conn.Close()
+			}
+			if !errors.Is(err, ErrInvalidReply) || loggedOut.Load() != tc.wantLogouts {
+				t.Fatalf("rejected login: invalid reply=%t, logout count=%d", errors.Is(err, ErrInvalidReply), loggedOut.Load())
+			}
+			ret, fields := "ret1", "ret"
+			if len(tc.codings) != 0 {
+				ret, fields = "missing", ""
+			}
+			wantShape := fmt.Sprintf("status=2xx close=false cookies=%d ret=%s tokeninfo=absent fields=%s", tc.wantCookies, ret, fields)
+			if err.Error() != ErrInvalidReply.Error() || LoginShape(err) != wantShape {
+				t.Fatal("wrong or non-redacted diagnostic")
+			}
+		})
+	}
+}
+
 // TestLoginUsernameCharacterLimit verifies that login and profile validation count UTF-8 characters.
 func TestLoginUsernameCharacterLimit(t *testing.T) {
 	_, opts := fakeGateway(t, func(w http.ResponseWriter, r *http.Request) {
@@ -743,7 +843,7 @@ func TestLoginUsernameCharacterLimit(t *testing.T) {
 // TestBareAndDuplicateSessionCookie rejects malformed occurrences in either order.
 func TestBareAndDuplicateSessionCookie(t *testing.T) {
 	for _, lines := range [][]string{{"SVPNCOOKIE"}, {"SVPNCOOKIE", "SVPNCOOKIE=x"}, {"SVPNCOOKIE=x", "SVPNCOOKIE"}} {
-		if _, _, err := readCookie(http.Header{"Set-Cookie": lines}); err == nil {
+		if _, _, err := readCookie(&http.Response{Header: http.Header{"Set-Cookie": lines}}); err == nil {
 			t.Fatal("accepted malformed session cookie")
 		}
 	}

@@ -116,25 +116,35 @@ and `ajax=1`. A continuation posts `username`, `realm`, `reqid`, and any `polid`
 empty `code2`, and `magic` for a typed code. Redirects are not followed and
 credentials are never replayed through another backend.
 
-Success requires HTTP 200 and one usable `SVPNCOOKIE` with no duplicate cookies
-of that name. Expired or malformed cookies are not usable. For a reply carrying a
-usable cookie, commas, ampersands, CR, and LF delimit segments throughout the
-bounded body. Each segment is trimmed of ASCII whitespace and one leading UTF-8
-BOM. The case-sensitive key is the text before the first `=`. A `tokeninfo`,
-`reqid`, `magic`, `polid`, `chal_msg`, or `challenge` field, or a bare `challenge`
-segment, rejects the reply. `ret` may be absent or appear once with value `1`.
-Other segments are inert, with no field-count or duplicate-key limit. This allows
+Bounded HTTP responses accept no `Content-Encoding` fields or only `identity`
+codings. Each comma-separated token in every field is checked case-insensitively
+with surrounding HTTP whitespace ignored. Unsupported codings are rejected
+before response classification.
+
+Success requires HTTP 200 and one usable `SVPNCOOKIE` in the response headers,
+without duplicates. Expired or malformed cookies are not usable. Any `SVPNCOOKIE`
+in a `Set-Cookie` trailer rejects the reply. For a reply carrying a usable cookie,
+commas, ampersands, CR, and LF delimit segments throughout the bounded body.
+Each segment is trimmed of ASCII whitespace and any leading UTF-8 BOMs. The key
+is the text before the first `=`, matched case-insensitively after trimming ASCII
+whitespace around it. A `tokeninfo`, `reqid`, `magic`, `polid`, `chal_msg`, or
+`challenge` field, or a bare `challenge` segment, rejects the reply. `ret` may be
+absent or appear once with value exactly `1` after segment trimming. Other
+segments are inert, with no field-count or duplicate-key limit. This allows
 ordinary redirect parameters and HTML markup without exempting any part of the
 body from the scan.
 
-A rejected reply's cookie is only used for one best-effort `GET /remote/logout`
-if there is one distinct usable value, even if that value was repeated. No logout
-is attempted if multiple distinct usable values make the session ambiguous. A
-rejected reply never allocates a tunnel. Without a usable cookie, the strict
-parser skips leading ASCII whitespace and one leading UTF-8 BOM before parsing
-each segment. Explicit rejection maps to password, code, or push errors, and valid
-challenge fields permit only the matching continuation. Malformed or unsupported
-shapes fail closed.
+Parsed headers and trailers are considered together for duplicate detection and
+cleanup. On rejection, exactly one distinct usable cookie value is used only for
+one best-effort `GET /remote/logout`, even if repeated or found only in a trailer.
+No logout is attempted if multiple distinct usable values make the session
+ambiguous. A rejected reply never allocates a tunnel. Without a usable cookie,
+the strict parser skips leading ASCII whitespace and one leading UTF-8 BOM before
+parsing each segment and still matches keys case-sensitively. Explicit rejection
+maps to password, code, or push errors, and valid challenge fields permit only the
+matching continuation. An HTTP 401 with a `<form` start tag (case-insensitive,
+followed by ASCII whitespace, `>`, or `/`) is an unsupported challenge. Malformed
+or unsupported shapes fail closed.
 
 Push is sent at most once per explicit connect and is not automatically retried.
 An accepted push cookie ends the human approval wait and starts the negotiation

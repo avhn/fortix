@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"sync"
 	"time"
@@ -206,6 +207,18 @@ func (w *wireHTTP) request(ctx context.Context, path, cookie string, limit int64
 	return w.reply(ctx, path, limit)
 }
 
+// identityEncoding admits only identity codings, including when no coding is specified.
+func identityEncoding(fields http.Header) bool {
+	for _, field := range fields.Values("Content-Encoding") {
+		for coding := range strings.SplitSeq(field, ",") {
+			if !strings.EqualFold(strings.Trim(coding, " \t"), "identity") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // reply reads one bounded HTTP response without discarding prefetched tunnel bytes.
 func (w *wireHTTP) reply(ctx context.Context, path string, limit int64) (*http.Response, []byte, error) {
 	// Parse in one reader so prefetched bytes remain visible to the next probe.
@@ -229,10 +242,19 @@ func (w *wireHTTP) reply(ctx context.Context, path string, limit int64) (*http.R
 		return nil, nil, ErrInvalidReply
 	}
 	// Once headers are parsed, login must be able to recover a cookie even on body failure.
-	if response.ProtoMajor != 1 || response.ProtoMinor != 1 || response.Header.Get("Content-Encoding") != "" && response.Header.Get("Content-Encoding") != "identity" {
+	if response.ProtoMajor != 1 || response.ProtoMinor != 1 {
+		return response, nil, ErrInvalidReply
+	}
+	identity := identityEncoding(response.Header)
+	// Read bounded chunk framing on rejected logins too: a trailer can change logout ownership.
+	if !identity && (path != "/remote/logincheck" || len(response.TransferEncoding) == 0) {
 		return response, nil, ErrInvalidReply
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	if !identity || !identityEncoding(response.Trailer) {
+		clear(body)
+		return response, nil, ErrInvalidReply
+	}
 	if err != nil {
 		clear(body)
 		var timeout net.Error

@@ -196,13 +196,33 @@ const loginWhitespace = " \t\v\f\r\n"
 // loginSeparator identifies segment boundaries without guessing the reply format.
 func loginSeparator(c rune) bool { return c == ',' || c == '&' || c == '\r' || c == '\n' }
 
-// trimLoginPrefix skips leading ASCII whitespace and one UTF-8 BOM before a field.
-func trimLoginPrefix(part []byte) []byte {
+// trimLoginPrefix skips leading ASCII whitespace and one BOM, or all BOMs for a cookie reply.
+func trimLoginPrefix(part []byte, allBOMs bool) []byte {
 	part = bytes.TrimLeft(part, loginWhitespace)
-	if after, ok := bytes.CutPrefix(part, []byte("\xEF\xBB\xBF")); ok {
+	for {
+		after, ok := bytes.CutPrefix(part, []byte("\xEF\xBB\xBF"))
+		if !ok {
+			return part
+		}
 		part = bytes.TrimLeft(after, loginWhitespace)
+		if !allBOMs {
+			return part
+		}
 	}
-	return part
+}
+
+// hasFormStart detects an HTML form start tag without matching longer tag names.
+func hasFormStart(body []byte) bool {
+	for {
+		_, tag, ok := bytes.Cut(body, []byte("<"))
+		if !ok {
+			return false
+		}
+		if len(tag) > 4 && bytes.EqualFold(tag[:4], []byte("form")) && strings.IndexByte(loginWhitespace+">/", tag[4]) >= 0 {
+			return true
+		}
+		body = tag
+	}
 }
 
 // recordField retains a known field for classification or a value-free diagnostic.
@@ -224,14 +244,15 @@ func (r *loginReply) recordField(key string, value []byte) {
 func (r *loginReply) scanCookieBody(body []byte) error {
 	var err error
 	for part := range bytes.FieldsFuncSeq(body, loginSeparator) {
-		part = bytes.TrimRight(trimLoginPrefix(part), loginWhitespace)
+		part = bytes.TrimRight(trimLoginPrefix(part, true), loginWhitespace)
 		name, value, has := bytes.Cut(part, []byte("="))
-		if !has && !bytes.Equal(name, []byte("challenge")) {
+		if !has && !bytes.EqualFold(name, []byte("challenge")) {
 			continue
 		}
-		switch string(name) {
+		key := strings.ToLower(string(bytes.Trim(name, loginWhitespace)))
+		switch key {
 		case "ret":
-			if _, seen := r.fields["ret"]; seen || !bytes.Equal(value, []byte("1")) {
+			if _, seen := r.fields[key]; seen || !bytes.Equal(value, []byte("1")) {
 				err = ErrInvalidReply
 			}
 		case "tokeninfo", "reqid", "magic", "polid", "chal_msg", "challenge":
@@ -240,8 +261,8 @@ func (r *loginReply) scanCookieBody(body []byte) error {
 			continue
 		}
 		// Keep the first occurrence of each auth key for the shape diagnostic.
-		if _, seen := r.fields[string(name)]; !seen {
-			r.recordField(string(name), value)
+		if _, seen := r.fields[key]; !seen {
+			r.recordField(key, value)
 		}
 	}
 	return err
@@ -251,11 +272,11 @@ func (r *loginReply) scanCookieBody(body []byte) error {
 func parseReply(res *http.Response, body []byte) (loginReply, error) {
 	r := loginReply{fields: make(map[string][]byte), status: res.StatusCode, closing: res.Close}
 	var err error
-	r.cookie, r.cookies, err = readCookie(res.Header)
+	r.cookie, r.cookies, err = readCookie(res)
 	if len(body) > maxLoginBody {
 		return r, ErrInvalidReply
 	}
-	r.htmlForm = res.StatusCode == 401 && bytes.Contains(bytes.ToLower(body), []byte("<form"))
+	r.htmlForm = res.StatusCode == http.StatusUnauthorized && hasFormStart(body)
 	if r.cookie != "" {
 		if scanErr := r.scanCookieBody(body); scanErr != nil {
 			return r, scanErr
@@ -264,7 +285,7 @@ func parseReply(res *http.Response, body []byte) (loginReply, error) {
 	}
 	count := 0
 	for part := range bytes.FieldsFuncSeq(body, loginSeparator) {
-		part = trimLoginPrefix(part)
+		part = trimLoginPrefix(part, false)
 		if len(part) == 0 {
 			continue
 		}
@@ -295,30 +316,35 @@ func parseReply(res *http.Response, body []byte) (loginReply, error) {
 // loginControl reports controls forbidden in parsed login fields.
 func loginControl(c rune) bool { return c < 32 || c == 127 }
 
-// readCookie separates one explicit clearing cookie from usable session credentials.
-// A single distinct usable value is returned for cleanup, even if duplicates invalidate the reply.
-// Multiple distinct values are ambiguous, so none is sent back.
-func readCookie(headers http.Header) (string, int, error) {
+// readCookie separates clearing cookies from usable session credentials. Duplicates
+// across headers and trailers, or any session cookie in a trailer, invalidate login.
+// A single distinct usable value is still returned for cleanup; ambiguous values are not.
+func readCookie(res *http.Response) (string, int, error) {
 	occurrences, usable := 0, 0
 	value := ""
 	invalid := false
-	for _, line := range headers.Values("Set-Cookie") {
-		pair, attrs, _ := strings.Cut(line, ";")
-		name, v, ok := strings.Cut(strings.TrimSpace(pair), "=")
-		if strings.TrimSpace(name) != "SVPNCOOKIE" {
-			continue
-		}
-		occurrences++
-		if !ok || name != "SVPNCOOKIE" || !validCookieValue(v) || !validCookieLifetime(attrs, v == "") {
-			invalid = true
-			continue
-		}
-		if v != "" {
-			usable++
-			if usable == 1 {
-				value = v
-			} else if value != v {
-				value = ""
+	for i, headers := range [...]http.Header{res.Header, res.Trailer} {
+		for _, line := range headers.Values("Set-Cookie") {
+			pair, attrs, _ := strings.Cut(line, ";")
+			name, v, ok := strings.Cut(strings.TrimSpace(pair), "=")
+			if strings.TrimSpace(name) != "SVPNCOOKIE" {
+				continue
+			}
+			occurrences++
+			if i == 1 {
+				invalid = true // A trailer value can be used only for logout.
+			}
+			if !ok || name != "SVPNCOOKIE" || !validCookieValue(v) || !validCookieLifetime(attrs, v == "") {
+				invalid = true
+				continue
+			}
+			if v != "" {
+				usable++
+				if usable == 1 {
+					value = v
+				} else if value != v {
+					value = ""
+				}
 			}
 		}
 	}
@@ -418,11 +444,11 @@ func (e *replyError) Unwrap() error { return e.cause }
 // Shape exposes only the preformatted, value-free diagnostic.
 func (e *replyError) Shape() string { return e.shape }
 
-// postLogin retains any uniquely usable cookie from parsed headers even if the body read fails.
+// postLogin retains a uniquely usable cookie from parsed headers and trailers on wire failure.
 func (a *authAttempt) postLogin(ctx context.Context, form []byte, budget time.Duration) (*http.Response, []byte, error) {
 	res, body, err := a.wire.postLogin(ctx, form, budget)
 	if err != nil && res != nil {
-		a.cookie, _, _ = readCookie(res.Header)
+		a.cookie, _, _ = readCookie(res)
 	}
 	return res, body, err
 }
