@@ -199,6 +199,17 @@ final class AppTests: XCTestCase {
     XCTAssertTrue(lines.allSatisfy { $0.count <= 30 })
   }
 
+  /// TestPushApprovalDetail exposes same-phase progress in the window and menu without duplicate text.
+  @MainActor func testPushApprovalDetail() async throws {
+    let model = AppModel()
+    await model.receive(try Fixture.state("authenticating", attempt: 1, detail: "authenticating"))
+    XCTAssertNil(model.states["work"]?.menuDetail)
+    await model.receive(
+      try Fixture.state("authenticating", attempt: 1, detail: "waiting for push approval"))
+    XCTAssertEqual(model.states["work"]?.detail, "waiting for push approval")
+    XCTAssertEqual(model.states["work"]?.menuDetail, "waiting for push approval")
+  }
+
   /// TestHandshakeAndQuit verifies connecting or closing the app never starts or stops a tunnel.
   @MainActor func testHandshakeAndQuit() async throws {
     let transport = AppTransport()
@@ -285,6 +296,90 @@ final class AppTests: XCTestCase {
     XCTAssertEqual(stored, [added, edited])
     let operations = await transport.operations()
     XCTAssertEqual(operations.filter { $0 == "profile.put" }.count, 2)
+    await model.stop()
+  }
+
+  /// TestConfirmedSwitchPreservesProfile writes only the selected profile's backend after confirmation.
+  @MainActor func testConfirmedSwitchPreservesProfile() async throws {
+    var original = Fixture.legacyProfile
+    var other = original
+    other.id = "other"
+    let transport = AppTransport(profiles: [original, other], connected: false)
+    let model = AppModel(client: HelperClient(connector: { _ in transport }))
+    try await model.connectHelper()
+    XCTAssertNil(model.nativeSwitchProfile)
+    XCTAssertEqual(model.profiles, [other, original])
+    XCTAssertFalse(model.canSwitchToNative(Fixture.profile))
+
+    model.requestNativeSwitch(original)
+    let selected = try XCTUnwrap(model.nativeSwitchProfile)
+    let before = await transport.operations()
+    XCTAssertFalse(before.contains("profile.put"))
+
+    // A newer stored edit must survive even though the dialog was opened from a stale list.
+    original.name = "Updated Work"
+    await transport.store(original)
+    try await model.switchToNative(selected.id)
+    model.cancelNativeSwitch()
+    original.backend = "native"
+    XCTAssertEqual(model.profiles, [other, original])
+    let stored = await transport.storedProfiles()
+    XCTAssertEqual(stored, [other, original])
+    let operations = await transport.operations()
+    XCTAssertEqual(operations.filter { $0 == "profile.put" }.count, 1)
+    XCTAssertFalse(operations.contains("up"))
+    await model.stop()
+  }
+
+  /// TestSwitchCancelledKeepsOpenfortivpn discards the pending selection without a helper write.
+  @MainActor func testSwitchCancelledKeepsOpenfortivpn() async throws {
+    let original = Fixture.legacyProfile
+    let transport = AppTransport(profiles: [original], connected: false)
+    let model = AppModel(client: HelperClient(connector: { _ in transport }))
+    try await model.connectHelper()
+    model.requestNativeSwitch(original)
+    XCTAssertEqual(model.nativeSwitchProfile, original)
+    model.cancelNativeSwitch()
+    XCTAssertNil(model.nativeSwitchProfile)
+    XCTAssertEqual(model.profiles, [original])
+    let stored = await transport.storedProfiles()
+    XCTAssertEqual(stored, [original])
+    let operations = await transport.operations()
+    XCTAssertFalse(operations.contains("profile.put"))
+    await model.stop()
+  }
+
+  /// TestNativeSwitchDisabledWhileActive also refuses confirmation after the selected profile starts.
+  @MainActor func testNativeSwitchDisabledWhileActive() async throws {
+    let original = Fixture.legacyProfile
+    let transport = AppTransport(profiles: [original])
+    let model = AppModel(client: HelperClient(connector: { _ in transport }))
+    try await model.connectHelper()
+    model.requestNativeSwitch(original)
+    XCTAssertFalse(model.canSwitchToNative(original))
+    XCTAssertNil(model.nativeSwitchProfile)
+
+    await model.receive(try Fixture.state("disconnected", attempt: 1))
+    model.requestNativeSwitch(original)
+    let selected = try XCTUnwrap(model.nativeSwitchProfile)
+    await model.receive(try Fixture.state("starting", attempt: 2))
+    XCTAssertFalse(model.canSwitchToNative(original))
+    do {
+      try await model.switchToNative(selected.id)
+      XCTFail("an active profile switched backends")
+    } catch {
+      XCTAssertEqual(error as? AppModel.SaveError, .nativeSwitchUnavailable)
+    }
+    await model.receive(
+      try Fixture.event([
+        "type": "state", "profile": original.id, "attempt": 2, "state": "failed",
+        "wanted": true, "cleanup_pending": true,
+      ]))
+    XCTAssertFalse(model.canSwitchToNative(original))
+    await model.receive(try Fixture.state("failed", attempt: 2))
+    XCTAssertTrue(model.canSwitchToNative(original))
+    let operations = await transport.operations()
+    XCTAssertFalse(operations.contains("profile.put"))
     await model.stop()
   }
 
@@ -378,8 +473,8 @@ final class AppTests: XCTestCase {
     XCTAssertEqual(provider.count, 0)
   }
 
-  /// TestSecondFactorNeverPersists verifies codes do not enter the password secure store even if requested.
-  @MainActor func testSecondFactorNeverPersists() async throws {
+  /// TestSequentialCodeSheetsNeverUseKeychain checks that one attempt opens a fresh sheet for each code.
+  @MainActor func testSequentialCodeSheetsNeverUseKeychain() async throws {
     let transport = AppTransport()
     let provider = MemoryKeychain()
     let model = AppModel(
@@ -387,10 +482,63 @@ final class AppTests: XCTestCase {
       keychain: KeychainStore(provider: provider))
     try await model.connectHelper()
     await model.receive(try Fixture.state("waiting_code", attempt: 1))
-    await model.receive(try Fixture.challenge(attempt: 1, kind: "code"))
-    try await model.answer(XCTUnwrap(model.prompts.first), secret: "123456", remember: true)
+    await model.receive(try Fixture.challenge(attempt: 1, kind: "code", id: "first-code"))
+    let first = try XCTUnwrap(model.currentPrompt)
+    try await model.answer(first, secret: "123456", remember: true)
+    XCTAssertNil(model.currentPrompt)
+
+    await model.receive(try Fixture.state("authenticating", attempt: 1))
+    await model.receive(try Fixture.state("waiting_code", attempt: 1))
+    await model.receive(try Fixture.challenge(attempt: 1, kind: "code", id: "second-code"))
+    let second = try XCTUnwrap(model.currentPrompt)
+    XCTAssertNotEqual(second.id, first.id)
+    XCTAssertFalse(model.isCurrent(first))
+    XCTAssertTrue(model.isCurrent(second))
+    try await model.answer(second, secret: "654321", remember: true)
     await model.receive(try Fixture.state("connected", attempt: 1))
+    XCTAssertNil(model.currentPrompt)
+    let answers = await transport.answeredChallenges()
+    XCTAssertEqual(answers, ["first-code", "second-code"])
+    XCTAssertEqual(provider.readCount, 0)
     XCTAssertEqual(provider.count, 0)
+    await model.stop()
+  }
+
+  /// TestInvalidCodeAnswerKeepsSameSheet checks retry identity, inline validation, and password retention.
+  @MainActor func testInvalidCodeAnswerKeepsSameSheet() async throws {
+    let transport = AppTransport()
+    let provider = MemoryKeychain()
+    let keychain = KeychainStore(provider: provider)
+    let model = AppModel(client: HelperClient(connector: { _ in transport }), keychain: keychain)
+    try await model.connectHelper()
+    await model.receive(try Fixture.state("waiting_password", attempt: 1))
+    await model.receive(try Fixture.challenge(attempt: 1))
+    try await model.answer(
+      XCTUnwrap(model.currentPrompt), secret: "synthetic-password", remember: true)
+    await model.receive(try Fixture.state("waiting_code", attempt: 1))
+    await model.receive(try Fixture.challenge(attempt: 1, kind: "code", id: "first-code"))
+    let first = try XCTUnwrap(model.currentPrompt)
+    await transport.invalidateNextAnswer()
+
+    try await model.answer(first, secret: "bad code", remember: false)
+    XCTAssertEqual(model.currentPrompt?.id, first.id)
+    XCTAssertTrue(model.isCurrent(first))
+    XCTAssertEqual(
+      model.currentPrompt?.validationMessage, "enter 1 to 64 visible ASCII characters")
+    XCTAssertNil(model.message)
+
+    try await model.answer(first, secret: "123456", remember: false)
+    XCTAssertNil(model.currentPrompt)
+    await model.receive(try Fixture.challenge(attempt: 1, kind: "code", id: "second-code"))
+    let second = try XCTUnwrap(model.currentPrompt)
+    XCTAssertNil(second.validationMessage)
+    try await model.answer(second, secret: "654321", remember: false)
+    await model.receive(try Fixture.state("connected", attempt: 1))
+    let answers = await transport.answeredChallenges()
+    XCTAssertEqual(answers, ["challenge-1", "first-code", "first-code", "second-code"])
+    let saved = try await keychain.get(CredentialKey(profile: Fixture.profile))
+    XCTAssertTrue(saved == "synthetic-password", "the opted-in password was not retained")
+    await model.stop()
   }
 
   /// TestKeychainReuseAndForget uses the exact shared identity and removes it without a disk fallback.
@@ -546,6 +694,15 @@ private enum Fixture {
   static let profile = VPNProfile(
     id: "work", name: "Work", gateway: .init(host: "vpn.example"), username: "user")
 
+  /// LegacyProfile exercises stored settings, including omitted defaults and a helper-owned pin.
+  static let legacyProfile = VPNProfile(
+    id: "work", name: "Work", gateway: .init(host: "vpn.example.com", port: nil),
+    username: "jane.doe", backend: "openfortivpn", realm: "employees",
+    trustedCert: String(repeating: "ab", count: 32),
+    mfa: .init(mode: "totp", digits: 8, period: 60, algorithm: "SHA256"),
+    routes: .init(mode: "custom", include: ["10.20.0.0/16"], preserveLAN: false),
+    dns: .init(mode: "split", domains: ["corp.example.com"]))
+
   /// WaitUntil permits five seconds of actor scheduling and fails instead of hanging on lifecycle regressions.
   @MainActor static func waitUntil(_ condition: @MainActor () -> Bool) async throws {
     for _ in 0..<500 {
@@ -562,18 +719,20 @@ private enum Fixture {
   }
 
   /// State creates a wanted-profile transition for a specific tunnel generation.
-  static func state(_ state: String, attempt: UInt64) throws -> HelperEvent {
+  static func state(_ state: String, attempt: UInt64, detail: String = "") throws -> HelperEvent {
     try event([
       "type": "state", "profile": "work", "attempt": attempt, "state": state,
-      "detail": "", "wanted": state != "disconnected", "initiated": true, "cleanup_pending": false,
+      "detail": detail, "wanted": state != "disconnected", "initiated": true, "cleanup_pending": false,
     ])
   }
 
-  /// Challenge creates a password or code prompt with a generation-specific challenge ID.
-  static func challenge(attempt: UInt64, kind: String = "password") throws -> HelperEvent {
+  /// Challenge creates a password or code prompt with an optional ID for sequential challenges.
+  static func challenge(attempt: UInt64, kind: String = "password", id: String? = nil) throws
+    -> HelperEvent
+  {
     try event([
       "type": "challenge", "profile": "work", "attempt": attempt,
-      "challenge_id": "challenge-\(attempt)", "kind": kind, "prompt": "Synthetic prompt",
+      "challenge_id": id ?? "challenge-\(attempt)", "kind": kind, "prompt": "Synthetic prompt",
     ])
   }
 
@@ -602,14 +761,19 @@ private actor AppTransport: HelperTransport {
   private var closed = false
   /// Requests permit assertions on emitted operations without retaining secret diagnostics.
   private var requests: [String] = []
-  /// Stopped changes the authoritative snapshot only after a down request.
-  private var stopped = false
+  /// AnswerIDs records challenge identity without retaining submitted credentials.
+  private var answerIDs: [String] = []
+  /// RejectAnswer returns a one-shot helper validation error for the next answer.
+  private var rejectAnswer = false
+  /// Stopped selects an idle snapshot at construction or after a down request.
+  private var stopped: Bool
   /// Configurations retain helper-owned profiles so rejected drafts can be checked for data loss.
   private var configurations: [String: VPNProfile]
 
   /// Creates an isolated helper store with the supplied synthetic profiles and no transport side effects.
-  init(profiles: [VPNProfile] = [Fixture.profile]) {
+  init(profiles: [VPNProfile] = [Fixture.profile], connected: Bool = true) {
     configurations = Dictionary(uniqueKeysWithValues: profiles.map { ($0.id, $0) })
+    stopped = !connected
   }
 
   /// Read suspends until a deterministic response or explicit close wakes it.
@@ -647,6 +811,14 @@ private actor AppTransport: HelperTransport {
     case "profile.put":
       guard let data = request.profileJSON else { throw CoreError.invalidProfile }
       store(try data.decode(VPNProfile.self))
+    case "answer":
+      guard let id = request.challengeID else { throw CoreError.invalidMessage }
+      answerIDs.append(id)
+      if rejectAnswer {
+        rejectAnswer = false
+        response["ok"] = false
+        response["error"] = ["code": "INVALID", "message": "enter 1 to 64 visible ASCII characters"]
+      }
     case "down": stopped = true
     case "logs": response["data"] = ["redacted diagnostic"]
     default: break
@@ -679,6 +851,12 @@ private actor AppTransport: HelperTransport {
     configurations.keys.sorted().compactMap { configurations[$0] }
   }
 
+  /// InvalidateNextAnswer makes the next answer fail validation without consuming the challenge.
+  func invalidateNextAnswer() { rejectAnswer = true }
+
+  /// AnsweredChallenges returns challenge IDs in submission order, including rejected answers.
+  func answeredChallenges() -> [String] { answerIDs }
+
   /// Operations returns only operation names, not credentials or shell arguments.
   func operations() -> [String] { requests }
 }
@@ -702,6 +880,14 @@ private final class MemoryKeychain: KeychainProvider, @unchecked Sendable {
   private let lock = NSLock()
   /// Values contain only explicitly supplied synthetic credentials.
   private var values: [String: Data] = [:]
+  /// Reads counts all lookups, including attempts to read missing credentials.
+  private var reads = 0
+  /// ReadCount exposes lookup activity without exposing any credential values.
+  var readCount: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return reads
+  }
   /// Count reports the number of persisted entries without revealing their contents.
   var count: Int {
     lock.lock()
@@ -713,6 +899,7 @@ private final class MemoryKeychain: KeychainProvider, @unchecked Sendable {
   func read(service: String, account: String) throws -> Data {
     lock.lock()
     defer { lock.unlock() }
+    reads += 1
     guard let value = values[service + account] else { throw KeychainError.notFound }
     return value
   }
