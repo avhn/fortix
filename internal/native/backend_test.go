@@ -1,10 +1,12 @@
 package native
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -178,6 +180,89 @@ func TestStaleCodeSequence(t *testing.T) {
 	}
 }
 
+// TestMalformedLoginOutcome verifies fixed authentication outcomes and value-free diagnostics.
+func TestMalformedLoginOutcome(t *testing.T) {
+	for _, tc := range []struct{ name, body, shape string }{
+		{"empty field", "ret=0&=unexpected", "status=2xx close=false cookies=0 ret=ret0 tokeninfo=absent fields=ret"},
+		{"prompt without magic", "ret=2,tokeninfo=ftm_push,reqid=fixture", "status=2xx close=false cookies=0 ret=ret2 tokeninfo=F fields=reqid,ret,tokeninfo"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, opts := fakeGateway(t, func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, tc.body)
+			})
+			tunnel := factorTunnel(t, opts, "prompt", nil)
+			answerNativePassword(t, tunnel)
+			for e := range tunnel.Events() {
+				if e != (backend.Outcome{Failure: backend.AuthFailure, Detail: ErrInvalidReply.Error()}) {
+					t.Fatalf("unexpected login observation %T", e)
+				}
+			}
+			err := tunnel.Wait()
+			if !errors.Is(err, ErrInvalidReply) || LoginShape(err) != tc.shape {
+				t.Fatalf("unexpected login result: %v, shape %q", err, LoginShape(err))
+			}
+		})
+	}
+}
+
+// TestInvalidHTTPReplyOutcome keeps malformed allocation and config replies out of authentication.
+func TestInvalidHTTPReplyOutcome(t *testing.T) {
+	for _, path := range []string{"/remote/logincheck", "/remote/index", "/remote/fortisslvpn_xml"} {
+		t.Run(path, func(t *testing.T) {
+			_, opts := fakeGateway(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case path:
+					w.Header().Set("Content-Length", "2")
+					_, _ = io.WriteString(w, "x")
+				case "/remote/logincheck":
+					w.Header().Set("Set-Cookie", "SVPNCOOKIE=fixture")
+				}
+			})
+			tunnel := factorTunnel(t, opts, "none", nil)
+			answerNativePassword(t, tunnel)
+			want := backend.Outcome{ExitCode: 1}
+			if path == "/remote/logincheck" {
+				want = backend.Outcome{Failure: backend.AuthFailure, Detail: ErrInvalidReply.Error()}
+			}
+			for e := range tunnel.Events() {
+				if e != want {
+					t.Fatalf("unexpected HTTP observation %#v, want %#v", e, want)
+				}
+			}
+			if err := tunnel.Wait(); !errors.Is(err, ErrInvalidReply) {
+				t.Fatal("expected malformed HTTP error", err)
+			}
+		})
+	}
+}
+
+// answerNativePassword satisfies the first request so a tunnel reaches logincheck.
+func answerNativePassword(t *testing.T, tunnel *Tunnel) {
+	t.Helper()
+	r := (<-tunnel.Events()).(backend.CredentialRequested).Request
+	if err := tunnel.Answer(t.Context(), r, []byte("fixture")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// brokenProbeConn injects a read error at the pre-allocation probe.
+type brokenProbeConn struct{ net.Conn }
+
+// Read reports a neutral transport failure rather than EOF or an idle timeout.
+func (brokenProbeConn) Read([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+// TestAllocateProbeFailure verifies password-only allocation reports a transport error.
+func TestAllocateProbeFailure(t *testing.T) {
+	conn, other := net.Pipe()
+	defer func() { _ = conn.Close(); _ = other.Close() }()
+	broken := brokenProbeConn{conn}
+	a := authAttempt{cookie: "SVPNCOOKIE=fixture", client: &Client{timeout: time.Second}, wire: &wireHTTP{conn: broken, reader: bufio.NewReader(broken)}}
+	_, err := a.allocate(t.Context())
+	if !errors.Is(err, io.ErrClosedPipe) || errors.Is(err, ErrSessionExpired) {
+		t.Fatal("allocation probe lost transport error", err)
+	}
+}
+
 // TestNativeAuthOutcomeSignalsPasswordOnly ensures factors cannot emit password rejection.
 func TestNativeAuthOutcomeSignalsPasswordOnly(t *testing.T) {
 	for _, tc := range []struct {
@@ -190,7 +275,7 @@ func TestNativeAuthOutcomeSignalsPasswordOnly(t *testing.T) {
 		{ErrPushNotApproved, backend.AuthFailure, false},
 		{ErrSessionExpired, backend.TimeoutFailure, false},
 		{&UnsupportedMFA{}, backend.AuthFailure, false},
-		{ErrInvalidReply, backend.AuthFailure, false},
+		{&replyError{cause: ErrInvalidReply}, backend.AuthFailure, false},
 		{ErrSignInRefused, backend.AuthFailure, false},
 		{ErrNewConnect, backend.AuthFailure, false},
 	} {

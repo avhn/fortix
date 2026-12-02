@@ -116,14 +116,19 @@ and `ajax=1`. A continuation posts `username`, `realm`, `reqid`, and any `polid`
 empty `code2`, and `magic` for a typed code. Redirects are not followed and
 credentials are never replayed through another backend.
 
-Replies are classified by bounded status and parsed form shape: success requires
-a usable `SVPNCOOKIE`; explicit rejection maps to authentication, code, push, or
-expiry errors; valid challenge fields permit only the matching continuation;
-malformed or unsupported shapes fail closed. Push is sent at most once per
-explicit connect and is not automatically retried. At most two code submissions
-are made per attempt. Continuation reuses the authenticated socket, or opens a
-fresh verified TLS connection to the recorded peer before its first write. A
-failed write is never replayed. No login cookie or reply body is logged.
+Success requires HTTP 200, one usable `SVPNCOOKIE` with no duplicate cookies of
+that name, and no `tokeninfo`, `reqid`, `magic`, `polid`, `chal_msg`, or `challenge`
+fields. `ret` may be absent or appear once with value `1`. Other fields and HTML
+landing content are inert within the body-size limit, and query parameters inside
+`redir` are not login fields. A uniquely usable cookie received in a rejected
+reply is owned for best-effort logout, not used to allocate a tunnel. Without a
+session cookie, explicit rejection maps to password, code, or push errors, and
+valid challenge fields permit only the matching continuation. Malformed or
+unsupported shapes fail closed. Push is sent at most once per explicit connect
+and is not automatically retried. At most two code submissions are made per
+attempt. Continuation reuses the authenticated socket, or opens a fresh verified
+TLS connection to the recorded peer before its first write. A failed write is
+never replayed. No login cookie or reply body is logged.
 
 Fixed user-visible failures include `authentication rejected`, `second-factor
 code rejected`, `push not approved; reconnect in prompt mode to enter a code`,

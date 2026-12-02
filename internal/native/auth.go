@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/avhn/fortix/internal/profile"
 )
 
 // authAttempt owns the current transport and any accepted session until handoff.
@@ -26,7 +28,7 @@ type authAttempt struct {
 
 // beginAuth consumes the password and acquires a session without allocating a tunnel.
 func (c *Client) beginAuth(ctx context.Context, credentials Credentials) (*authAttempt, error) {
-	if credentials.Username == "" || len(credentials.Username) > 256 || len(credentials.Password) == 0 || len(credentials.Password) > 4096 || len(credentials.Realm) > 256 {
+	if !profile.ValidUsername(credentials.Username) || len(credentials.Password) == 0 || len(credentials.Password) > 4096 || len(credentials.Realm) > 256 {
 		clear(credentials.Password)
 		return nil, errors.New("invalid native login credentials")
 	}
@@ -47,7 +49,7 @@ func (c *Client) beginAuth(ctx context.Context, credentials Credentials) (*authA
 			a.close()
 		}
 	}()
-	response, body, err := a.wire.postLogin(ctx, form, c.timeout)
+	response, body, err := a.postLogin(ctx, form, c.timeout)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -162,6 +164,7 @@ const (
 type continuation struct {
 	kind                                   tokenClass
 	reqid, polid, grp, portal, peer, magic []byte
+	shape                                  string // Value-free diagnostic if the reply cannot be used for code entry.
 }
 
 // discardNext clears the consumed challenge before another result can replace it.
@@ -199,7 +202,9 @@ func parseReply(res *http.Response, body []byte) (loginReply, error) {
 	count := 0
 	for len(body) > 0 {
 		part := body
+		var sep byte
 		if i := bytes.IndexAny(body, ",&\r\n"); i >= 0 {
+			sep = body[i]
 			part, body = body[:i], body[i+1:]
 		} else {
 			body = nil
@@ -208,29 +213,39 @@ func parseReply(res *http.Response, body []byte) (loginReply, error) {
 			continue
 		}
 		name, v, has := bytes.Cut(part, []byte("="))
-		if !has {
-			for _, key := range loginKeys {
-				if bytes.Equal(name, []byte(key)) {
-					return r, ErrInvalidReply
+		if len(name) == 0 {
+			return r, ErrInvalidReply
+		}
+		if r.cookie != "" {
+			switch string(name) {
+			case "redir":
+				// An ampersand in the redirect query is not a login field delimiter.
+				if sep == '&' && bytes.ContainsRune(v, '?') {
+					if end := bytes.IndexAny(body, ",\r\n"); end >= 0 {
+						body = body[end+1:]
+					} else {
+						body = nil
+					}
 				}
+				continue
+			case "grp", "portal", "peer":
+				continue
 			}
-			if r.cookie == "" && !r.htmlForm && r.status == 200 {
+			// Only auth fields matter with a cookie; the body-size limit bounds inert text.
+		} else if !r.htmlForm && (!has && r.status == 200 || has && bytes.IndexFunc(part, loginControl) >= 0) {
+			return r, ErrInvalidReply
+		}
+		if r.cookie == "" && has {
+			count++
+			if count > 64 {
 				return r, ErrInvalidReply
 			}
-			continue
-		}
-		if r.cookie == "" && !r.htmlForm && bytes.IndexFunc(part, func(c rune) bool { return c < 32 || c == 127 }) >= 0 {
-			return r, ErrInvalidReply
-		}
-		count++
-		if count > 64 {
-			return r, ErrInvalidReply
 		}
 		for _, key := range loginKeys {
 			if !bytes.Equal(name, []byte(key)) {
 				continue
 			}
-			if _, dup := r.fields[key]; dup || len(v) > 2048 || bytes.IndexFunc(v, func(c rune) bool { return c < 32 || c == 127 }) >= 0 {
+			if _, dup := r.fields[key]; !has || dup || len(v) > 2048 || bytes.IndexFunc(v, loginControl) >= 0 {
 				return r, ErrInvalidReply
 			}
 			r.fields[key] = v
@@ -250,7 +265,11 @@ func parseReply(res *http.Response, body []byte) (loginReply, error) {
 	return r, err
 }
 
+// loginControl reports controls forbidden in parsed login fields.
+func loginControl(c rune) bool { return c < 32 || c == 127 }
+
 // readCookie separates one explicit clearing cookie from usable session credentials.
+// A unique usable value is returned for cleanup even if another cookie invalidates the reply.
 func readCookie(headers http.Header) (string, int, error) {
 	occurrences, usable := 0, 0
 	value := ""
@@ -271,8 +290,11 @@ func readCookie(headers http.Header) (string, int, error) {
 			value = "SVPNCOOKIE=" + v
 		}
 	}
+	if usable != 1 {
+		value = ""
+	}
 	if invalid || occurrences > 1 {
-		return "", usable, ErrInvalidReply
+		return value, usable, ErrInvalidReply
 	}
 	return value, usable, nil
 }
@@ -363,9 +385,19 @@ func (e *replyError) Unwrap() error { return e.cause }
 // Shape exposes only the preformatted, value-free diagnostic.
 func (e *replyError) Shape() string { return e.shape }
 
-// accept owns a successful cookie before honoring concurrent cancellation.
+// postLogin retains any uniquely usable cookie from parsed headers even if the body read fails.
+func (a *authAttempt) postLogin(ctx context.Context, form []byte, budget time.Duration) (*http.Response, []byte, error) {
+	res, body, err := a.wire.postLogin(ctx, form, budget)
+	if err != nil && res != nil {
+		a.cookie, _, _ = readCookie(res.Header)
+	}
+	return res, body, err
+}
+
+// accept owns any uniquely usable cookie before classifying the reply or honoring cancellation.
 func (a *authAttempt) accept(ctx context.Context, stage loginStage, res *http.Response, body []byte) error {
 	r, err := parseReply(res, body)
+	a.cookie = r.cookie
 	if err == nil {
 		err = a.decide(stage, r)
 	}
@@ -407,8 +439,10 @@ func (a *authAttempt) decide(stage loginStage, r loginReply) error {
 		if hasRet && ret != "1" {
 			return ErrInvalidReply
 		}
-		a.cookie = r.cookie
 		return nil
+	}
+	if _, hasMessage := f["chal_msg"]; hasMessage {
+		extra--
 	}
 	if r.token == tokenUnknown {
 		return &UnsupportedMFA{}
@@ -447,6 +481,9 @@ func (a *authAttempt) decide(stage loginStage, r loginReply) error {
 		return ErrCodeRejected
 	}
 	a.next = &continuation{kind: r.token, reqid: bytes.Clone(f["reqid"]), magic: bytes.Clone(f["magic"]), polid: bytes.Clone(f["polid"]), grp: bytes.Clone(f["grp"]), portal: bytes.Clone(f["portal"]), peer: bytes.Clone(f["peer"])}
+	if len(a.next.magic) == 0 {
+		a.next.shape = r.shape()
+	}
 	return nil
 }
 
@@ -457,7 +494,7 @@ func (a *authAttempt) prepare(ctx context.Context) error {
 	}
 	w := a.wire
 	if w == nil {
-		return ErrSessionExpired
+		return net.ErrClosed
 	}
 	if w.reader.Buffered() != 0 {
 		return ErrInvalidReply
@@ -476,7 +513,7 @@ func (a *authAttempt) prepare(ctx context.Context) error {
 		case errors.As(err, &timeout) && timeout.Timeout():
 			return nil
 		case !errors.Is(err, io.EOF):
-			return ErrSessionExpired
+			return err
 		}
 	}
 	_ = w.conn.Close()
@@ -536,7 +573,7 @@ func (a *authAttempt) continueLogin(ctx context.Context, stage loginStage, owned
 	} else {
 		var res *http.Response
 		var body []byte
-		res, body, err = a.wire.postLogin(ctx, form, budget)
+		res, body, err = a.postLogin(ctx, form, budget)
 		if err == nil {
 			defer clear(body)
 			return a.accept(ctx, stage, res, body)

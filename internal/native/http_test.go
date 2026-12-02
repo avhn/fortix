@@ -227,9 +227,19 @@ func TestLoginRejections(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			wantLogout := tc.name == "tokeninfo-cookie" || tc.name == "ret-zero-cookie"
+			var loggedOut atomic.Bool
 			_, options := fakeGateway(t, func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/remote/logincheck" {
+				switch r.URL.Path {
+				case "/remote/logout":
+					if !wantLogout || r.Method != http.MethodGet || r.Header.Get("Cookie") != tc.cookie || loggedOut.Swap(true) {
+						t.Error("unexpected logout request")
+					}
+					return
+				case "/remote/logincheck":
+				default:
 					t.Error("followed rejected login or redirect")
+					return
 				}
 				if tc.cookie != "" {
 					w.Header().Set("Set-Cookie", tc.cookie)
@@ -249,6 +259,9 @@ func TestLoginRejections(t *testing.T) {
 			var mfa *UnsupportedMFA
 			if errors.As(err, &mfa) != tc.mfa || errors.Is(err, ErrAuthentication) != tc.auth {
 				t.Fatalf("wrong error type: %T %v", err, err)
+			}
+			if loggedOut.Load() != wantLogout {
+				t.Fatal("incorrect logout behavior on rejected login")
 			}
 		})
 	}
@@ -637,6 +650,74 @@ func TestCookieOwnedBeforeAllocation(t *testing.T) {
 	_, err = client.beginAuth(ctx, cred)
 	if !errors.Is(err, context.Canceled) || loggedOut.Load() != 1 || !bytes.Equal(cred.Password, make([]byte, len(cred.Password))) {
 		t.Fatalf("lost ownership on cancellation: err=%v logouts=%d", err, loggedOut.Load())
+	}
+}
+
+// TestRejectedLoginLogsOut verifies cleanup with a usable cookie even when login fails.
+func TestRejectedLoginLogsOut(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		want       error
+	}{
+		{"challenge with cookie", "ret=1&chal_msg=fixture", 200, ErrInvalidReply},
+		{"duplicate auth field", "ret=1&ret=1", 200, ErrInvalidReply},
+		{"oversized", strings.Repeat("x", maxLoginBody+1), 200, ErrInvalidReply},
+		{"refused", "", 403, ErrSignInRefused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var loggedOut atomic.Int32
+			_, opts := fakeGateway(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/remote/logincheck":
+					w.Header().Set("Set-Cookie", "SVPNCOOKIE=fixture")
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, tc.body)
+				case "/remote/logout":
+					if r.Method == http.MethodGet && r.Header.Get("Cookie") == "SVPNCOOKIE=fixture" {
+						loggedOut.Add(1)
+					}
+				default:
+					t.Error("allocated after rejected login")
+				}
+			})
+			c, err := NewClient(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Login(t.Context(), loginCredentials()); !errors.Is(err, tc.want) || loggedOut.Load() != 1 {
+				t.Fatalf("rejected login: error=%v, logout count=%d", err, loggedOut.Load())
+			}
+		})
+	}
+}
+
+// TestLoginUsernameCharacterLimit verifies that login and profile validation count UTF-8 characters.
+func TestLoginUsernameCharacterLimit(t *testing.T) {
+	_, opts := fakeGateway(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.FormValue("username") != strings.Repeat("é", 129) {
+			t.Error("unexpected username reached gateway")
+		}
+		_, _ = io.WriteString(w, "ret=0")
+	})
+	c, err := NewClient(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		username string
+		want     error
+	}{
+		{strings.Repeat("é", 129), ErrAuthentication},
+		{strings.Repeat("a", 257), nil},
+		{"bad\xff", nil},
+	} {
+		cred := loginCredentials()
+		cred.Username = tc.username
+		_, err := c.Login(t.Context(), cred)
+		if tc.want == nil && (err == nil || err.Error() != "invalid native login credentials") || tc.want != nil && !errors.Is(err, tc.want) {
+			t.Errorf("incorrect login result for %d username bytes: %v", len(tc.username), err)
+		}
 	}
 }
 

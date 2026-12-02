@@ -213,7 +213,6 @@ func nativeFixedMessages(t *testing.T, sentinel string) []string {
 		{native.ErrPushNotApproved, backend.AuthFailure, "push not approved; reconnect in prompt mode to enter a code"},
 		{native.ErrSessionExpired, backend.TimeoutFailure, "second-factor session expired; reconnect"},
 		{native.ErrNewConnect, backend.AuthFailure, "push approval requires a new connect"},
-		{native.ErrInvalidReply, backend.AuthFailure, "invalid gateway reply"},
 		{native.ErrSignInRefused, backend.AuthFailure, "gateway refused sign-in"},
 		{native.ErrAuthentication, backend.AuthFailure, "authentication rejected"},
 		{&native.UnsupportedMFA{}, backend.AuthFailure, "gateway challenge not supported by native login"},
@@ -223,6 +222,7 @@ func nativeFixedMessages(t *testing.T, sentinel string) []string {
 		"status=2xx close=false cookies=0 ret=other tokeninfo=X fields=reqid,ret,tokeninfo",
 		"waiting for push approval", "VPN password", "Enter your second-factor code",
 		"Code rejected. Enter a new second-factor code", "enter 1 to 64 visible ASCII characters", "connection cancelled",
+		"terminal error: invalid gateway reply",
 	)
 	for _, tc := range cases {
 		out := nativeOutcome(backend.Outcome{Detail: sentinel}, fmt.Errorf("%s: %w", sentinel, tc.cause))

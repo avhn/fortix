@@ -159,7 +159,7 @@ func (p *Profile) Validate() error {
 	if utf8.RuneCountInString(p.Realm) > 64 || !realmPattern.MatchString(p.Realm) {
 		add("realm", "must be at most 64 characters from A-Z, a-z, 0-9, dot, underscore, or hyphen")
 	}
-	if !validText(p.Username, 1, 256) || strings.TrimSpace(p.Username) != p.Username {
+	if !ValidUsername(p.Username) {
 		add("username", "must be 1..256 characters without controls or whitespace at ends")
 	}
 	if p.TrustedCert != "" {
@@ -294,6 +294,11 @@ func (p *Profile) validateDNS(add func(string, string)) {
 		}
 		seen[domain] = true
 	}
+}
+
+// ValidUsername reports whether a username has 1..256 Unicode characters without controls or surrounding whitespace.
+func ValidUsername(username string) bool {
+	return validText(username, 1, 256) && strings.TrimSpace(username) == username
 }
 
 // validText accepts valid UTF-8 with min..max Unicode characters and no control runes.

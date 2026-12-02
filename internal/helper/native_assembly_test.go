@@ -723,6 +723,56 @@ func TestWorkerExitWithLivePrompt(t *testing.T) {
 	}
 }
 
+// TestDownRacesQueuedAnswer holds the bridge at the ask acknowledgement until Down stops the worker.
+func TestDownRacesQueuedAnswer(t *testing.T) {
+	a := brokerActor(t)
+	w := &brokerWorker{events: make(chan backend.Event, 1), answers: make(chan string, 1), waiting: make(chan struct{}), release: make(chan struct{})}
+	w.complete()
+	a.tunnel = w
+	attempt := a.state.Attempt
+	w.events <- backend.CredentialRequested{Request: codeAsk(a).request}
+	done := make(chan struct{})
+	go func() { defer close(done); a.bridge(w, attempt, true, nil, nil) }()
+	t.Cleanup(func() { close(a.stopped); _ = w.Stop(context.Background()); <-done })
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	var ask controlInput
+	select {
+	case ask = <-a.controls:
+	case <-deadline.C:
+		t.Fatal("bridge did not ask")
+	}
+	if r := driveControl(a, ask); r.code != "" {
+		t.Fatal("actor refused ask", r.code)
+	}
+	if r := driveControl(a, controlInput{op: "answer", origin: &connection{}, challengeID: ask.ask.id, secret: []byte("1234")}); r.code != "" {
+		t.Fatal("actor refused answer", r.code)
+	}
+	var queued pinReply
+	select {
+	case queued = <-ask.ask.reply:
+		ask.ask.reply <- queued // Keep an alias to verify that the bridge clears the owned bytes.
+	default:
+		t.Fatal("no reply queued before Down")
+	}
+	driveControl(a, controlInput{op: "down"})
+	ask.reply <- controlReply{}
+	select {
+	case withdraw := <-a.controls:
+		a.control(withdraw)
+	case <-deadline.C:
+		t.Fatal("bridge did not withdraw")
+	}
+	select {
+	case <-done:
+	case <-deadline.C:
+		t.Fatal("bridge did not finish")
+	}
+	if len(w.answers) != 0 || len(ask.ask.reply) != 0 || string(queued.Secret) != "\x00\x00\x00\x00" {
+		t.Fatal("queued reply survived Down or reached the worker")
+	}
+}
+
 // reservedWorker records the replacement attempt before exposing its prompt.
 type reservedWorker struct {
 	*brokerWorker
@@ -766,8 +816,10 @@ func TestQueuedUpStartsForFirstCaller(t *testing.T) {
 				t.Fatal("queued connect not acknowledged")
 			}
 		}
-		if len(w.starts) != 0 || a.state.PushPermit || !a.snapshotFor(original).Initiated {
-			t.Fatal("reservation started or replaced the old owner before cleanup")
+		previous, queued := a.snapshotFor(original), a.snapshotFor(first)
+		if len(w.starts) != 0 || a.state.PushPermit || !previous.Initiated || queued.Initiated ||
+			queued.Attempt != previous.Attempt || queued.State != session.Stopping || !queued.Wanted {
+			t.Fatal("queued connection must see Wanted without Initiated on the predecessor")
 		}
 		if cancel {
 			driveControl(a, controlInput{op: "down", origin: second})

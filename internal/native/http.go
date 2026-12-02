@@ -228,25 +228,27 @@ func (w *wireHTTP) reply(ctx context.Context, path string, limit int64) (*http.R
 	if err != nil {
 		return nil, nil, ErrInvalidReply
 	}
+	// Once headers are parsed, login must be able to recover a cookie even on body failure.
 	if response.ProtoMajor != 1 || response.ProtoMinor != 1 || response.Header.Get("Content-Encoding") != "" && response.Header.Get("Content-Encoding") != "identity" {
-		return nil, nil, ErrInvalidReply
+		return response, nil, ErrInvalidReply
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
 	if err != nil {
 		clear(body)
 		var timeout net.Error
 		if errors.As(err, &timeout) && timeout.Timeout() {
-			return nil, nil, err
+			return response, nil, err
 		}
-		return nil, nil, ErrInvalidReply
+		return response, nil, ErrInvalidReply
 	}
 	if int64(len(body)) > limit {
 		// Do not drain an oversized body; the caller closes this connection on error.
 		clear(body)
-		return nil, nil, ErrInvalidReply
+		return response, nil, ErrInvalidReply
 	}
 	if err := response.Body.Close(); err != nil {
-		return nil, nil, errors.New("failed to close gateway HTTP body")
+		clear(body)
+		return response, nil, errors.New("failed to close gateway HTTP body")
 	}
 	// Allocation is followed by TLS reconnection; logout has no subsequent request.
 	if response.Close && path != "/remote/logincheck" && path != "/remote/fortisslvpn" && path != "/remote/logout" {
@@ -324,7 +326,15 @@ func (w *wireHTTP) postLogin(ctx context.Context, body []byte, readBudget time.D
 	res, data, err := w.reply(ctx, "/remote/logincheck", maxLoginBody)
 	var timeout net.Error
 	if errors.As(err, &timeout) && timeout.Timeout() {
-		return nil, nil, &loginReadTimeout{err}
+		return res, nil, &loginReadTimeout{err}
+	}
+	if errors.Is(err, ErrInvalidReply) {
+		var shape string
+		if res != nil {
+			r, _ := parseReply(res, nil)
+			shape = r.shape()
+		}
+		return res, nil, &replyError{err, shape}
 	}
 	return res, data, err
 }

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,7 +33,15 @@ func TestAuthDecisionMatrix(t *testing.T) {
 		{passwordStage, 200, code, "SVPNCOOKIE=x; Max-Age=0", ErrInvalidReply},
 		{passwordStage, 200, code, "SVPNCOOKIE=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=10", ErrInvalidReply},
 		{passwordStage, 200, "<html>challenge portal</html>", "SVPNCOOKIE=x", nil},
+		{passwordStage, 200, "ret=1,redir=/remote/hostcheck_install?auth_type=1&portal=full-access&rip=192.0.2.1&ret=0&polid=1", "SVPNCOOKIE=x", nil},
+		{passwordStage, 200, "ret=1,redir=/remote/hostcheck_install?auth_type=1&portal=full-access,challenge=form", "SVPNCOOKIE=x", ErrInvalidReply},
+		{passwordStage, 200, "ret=1&portal=full-access&peer=peer&grp=group&portal=other", "SVPNCOOKIE=x", nil},
+		{passwordStage, 200, "<html><body data-options='" + strings.Repeat("&class=fixture", 65) + "'></body></html>", "SVPNCOOKIE=x", nil},
+		{passwordStage, 200, "ret=1,chal_msg=fixture", "SVPNCOOKIE=x", ErrInvalidReply},
+		{passwordStage, 200, "ret=1&ret=1", "SVPNCOOKIE=x", ErrInvalidReply},
 		{passwordStage, 200, "ret=0", "", ErrAuthentication},
+		{passwordStage, 200, "ret=0&=unexpected", "", ErrInvalidReply},
+		{passwordStage, 200, "ret=0&chal_msg=fixture", "", ErrAuthentication},
 		{passwordStage, 302, "", "", ErrSignInRefused},
 		{passwordStage, 401, "<form>", "", &UnsupportedMFA{}},
 		{passwordStage, 200, "ret=6", "", &UnsupportedMFA{}},
@@ -46,6 +55,7 @@ func TestAuthDecisionMatrix(t *testing.T) {
 		{passwordStage, 200, push + ",magic=" + strings.Repeat("a", 2049), "", ErrInvalidReply},
 		{passwordStage, 200, strings.Repeat("x=1,", 64) + code, "", ErrInvalidReply},
 		{pushStage, 200, "ret=0", "", ErrPushNotApproved},
+		{pushStage, 200, "ret=0,chal_msg=fixture", "", ErrPushNotApproved},
 		{pushStage, 200, code, "", nil},
 		{pushStage, 200, strings.Replace(code, "ret=2", "ret=0", 1), "", nil},
 		{codeStage, 200, code, "", ErrInvalidReply},
@@ -64,7 +74,7 @@ func TestAuthDecisionMatrix(t *testing.T) {
 			matches = errors.As(err, &unsupported)
 		}
 		if !matches {
-			t.Fatalf("stage %d status %d: got %v want %v", tc.stage, tc.status, err, tc.want)
+			t.Errorf("stage %d status %d: got %v want %v", tc.stage, tc.status, err, tc.want)
 		}
 		if err == nil && (a.cookie != "") == (a.next != nil) {
 			t.Fatal("expected exactly one successor")
@@ -100,7 +110,7 @@ func FuzzLoginReply(f *testing.F) {
 			return
 		}
 		for _, stage := range []loginStage{passwordStage, pushStage, codeStage} {
-			a := authAttempt{codes: 1}
+			a := authAttempt{codes: 1, cookie: r.cookie}
 			if err = a.decide(stage, r); err == nil && (a.cookie != "") == (a.next != nil) {
 				t.Fatal("ambiguous transition")
 			}
@@ -280,10 +290,25 @@ func TestPartialWriteNeverReplays(t *testing.T) {
 	}
 }
 
-// TestPushReadOutlivesWriteBudget holds a reply past the ordinary write deadline.
+// deadlineRecorder records the budgets applied to the transport, excluding deadline resets.
+type deadlineRecorder struct {
+	net.Conn
+	budgets []time.Duration
+}
+
+// SetDeadline records a nonzero deadline and applies it to the underlying connection.
+func (c *deadlineRecorder) SetDeadline(deadline time.Time) error {
+	if !deadline.IsZero() {
+		c.budgets = append(c.budgets, time.Until(deadline))
+	}
+	return c.Conn.SetDeadline(deadline)
+}
+
+// TestPushReadOutlivesWriteBudget checks the actual probe, write, and held-read deadlines.
 func TestPushReadOutlivesWriteBudget(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
 	_, opts := fakeGateway(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/remote/logout" {
 			return
@@ -297,14 +322,37 @@ func TestPushReadOutlivesWriteBudget(t *testing.T) {
 		_, _ = io.WriteString(w, "ret=2,tokeninfo=ftm_push,reqid=q")
 	})
 	a := startChallenge(t, opts)
-	a.client.timeout = 50 * time.Millisecond
-	done := make(chan error, 1)
-	go func() { done <- a.push(t.Context(), time.Second) }()
-	<-entered
-	<-time.After(2 * a.client.timeout)
-	close(release)
-	if err := <-done; err != nil || a.cookie == "" {
-		t.Fatal("held push used write deadline", err)
+	const ordinary, human = time.Minute, 2 * time.Minute
+	a.client.timeout = ordinary
+	conn := &deadlineRecorder{Conn: a.wire.conn}
+	a.wire.conn = conn
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	defer unblock()
+	done := make(chan struct{})
+	var err error
+	go func() { defer close(done); err = a.push(ctx, human) }()
+	t.Cleanup(func() { <-done }) // Join before startChallenge closes the attempt.
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	select {
+	case <-entered:
+		unblock()
+	case <-done:
+		t.Fatal("worker exited before writing its push", err)
+	case <-deadline.C:
+		t.Fatal("gateway did not receive the push")
+	}
+	select {
+	case <-done:
+		if err != nil || a.cookie == "" {
+			t.Fatal("held push failed", err)
+		}
+	case <-deadline.C:
+		t.Fatal("worker did not finish reading the push reply")
+	}
+	if b := conn.budgets; len(b) != 3 || b[0] > 5*time.Millisecond || b[1] <= ordinary/2 || b[1] > ordinary || b[2] <= ordinary || b[2] > human {
+		t.Fatalf("unexpected probe, write, and read budgets: %v", b)
 	}
 }
 

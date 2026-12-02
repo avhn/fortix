@@ -186,7 +186,7 @@ func (t *Tunnel) authenticate() (*Connection, error) {
 	}
 	for a.next != nil {
 		if len(a.next.magic) == 0 {
-			return nil, ErrInvalidReply
+			return nil, &replyError{ErrInvalidReply, a.next.shape}
 		}
 		prompt := "Enter your second-factor code"
 		if a.codes > 0 {
@@ -480,7 +480,11 @@ func AuthOutcome(err error) (backend.Outcome, bool) {
 	if errors.As(err, &mfa) {
 		return backend.Outcome{Failure: backend.AuthFailure, Detail: (&UnsupportedMFA{}).Error()}, true
 	}
-	for _, cause := range []error{ErrAuthentication, ErrInvalidReply, ErrSignInRefused, ErrCodeRejected, ErrPushNotApproved, ErrSessionExpired, ErrNewConnect} {
+	var reply *replyError
+	if errors.Is(err, ErrInvalidReply) && errors.As(err, &reply) {
+		return backend.Outcome{Failure: backend.AuthFailure, Detail: ErrInvalidReply.Error()}, true
+	}
+	for _, cause := range []error{ErrAuthentication, ErrSignInRefused, ErrCodeRejected, ErrPushNotApproved, ErrSessionExpired, ErrNewConnect} {
 		if errors.Is(err, cause) {
 			reason := backend.AuthFailure
 			if cause == ErrSessionExpired {
