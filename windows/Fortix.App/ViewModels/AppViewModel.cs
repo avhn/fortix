@@ -593,22 +593,40 @@ public sealed class AppViewModel : ObservableObject
     }
 
     /// <summary>
+    /// Returns feedback for this prompt before any general operation message.
+    /// </summary>
+    /// <param name="prompt">The prompt.</param>
+    /// <returns>The feedback to display, if any.</returns>
+    internal string? PromptMessage(PendingPrompt prompt) => prompt.ValidationMessage ?? Message;
+
+    /// <summary>
     /// Submits a dialog answer, keeping invalid code feedback on the same prompt.
     /// </summary>
     /// <param name="prompt">The prompt.</param>
     /// <param name="secret">The typed answer.</param>
     /// <param name="remember">Whether to save a password after connecting.</param>
     /// <returns>True only when the helper accepted the answer.</returns>
-    public async Task<bool> SubmitAnswerAsync(PendingPrompt prompt, string secret, bool remember)
+    public Task<bool> SubmitAnswerAsync(PendingPrompt prompt, string secret, bool remember) =>
+        SubmitAnswerAsync(prompt, () => secret, remember);
+
+    /// <summary>
+    /// Takes and submits a dialog answer only after entering the operation gate.
+    /// </summary>
+    /// <param name="prompt">The prompt.</param>
+    /// <param name="takeSecret">Reads and clears the typed answer.</param>
+    /// <param name="remember">Whether to save a password after connecting.</param>
+    /// <returns>True only when the helper accepted the answer.</returns>
+    internal async Task<bool> SubmitAnswerAsync(PendingPrompt prompt, Func<string> takeSecret, bool remember)
     {
         ArgumentNullException.ThrowIfNull(prompt);
+        ArgumentNullException.ThrowIfNull(takeSecret);
         var accepted = false;
         await PerformAsync(async () =>
         {
             prompt.ValidationMessage = null;
             try
             {
-                await AnswerAsync(prompt, secret, remember);
+                await AnswerAsync(prompt, takeSecret(), remember);
                 accepted = true;
             }
             catch (HelperOperationException error) when (prompt.Event.Kind == "code" && error.Code == HelperErrorCodes.Invalid)

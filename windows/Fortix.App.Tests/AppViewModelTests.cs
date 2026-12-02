@@ -244,6 +244,37 @@ public sealed class AppViewModelTests
     }
 
     /// <summary>
+    /// A busy model must not take the typed answer or send it to the helper.
+    /// </summary>
+    [Fact]
+    public async Task BusyAnswerDoesNotTakeTypedInput()
+    {
+        var helper = new ScriptedHelper();
+        helper.Add(Sample());
+        var model = await Connected(helper);
+        await model.ReceiveAsync(State(SessionPhases.WaitingCode));
+        await model.ReceiveAsync(Code("code-1"));
+        var prompt = Assert.IsType<PendingPrompt>(model.CurrentPrompt);
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var active = model.PerformAsync(() => gate.Task);
+        var takes = 0;
+        try
+        {
+            Assert.False(await model.SubmitAnswerAsync(prompt, () => { takes++; return "123456"; }, remember: false));
+            Assert.Equal(0, takes);
+            Assert.Empty(helper.Sent("answer"));
+        }
+        finally
+        {
+            gate.SetResult();
+            await active;
+        }
+        Assert.True(await model.SubmitAnswerAsync(prompt, () => { takes++; return "123456"; }, remember: false));
+        Assert.Equal(1, takes);
+        Assert.Single(helper.Sent("answer"));
+    }
+
+    /// <summary>
     /// An invalid code can be re-entered on the same prompt and does not discard a remembered password.
     /// </summary>
     [Fact]
@@ -269,6 +300,9 @@ public sealed class AppViewModelTests
         Assert.False(model.Busy);
         Assert.Equal(validation, prompt.ValidationMessage);
         Assert.Null(model.Message);
+        Assert.False(await model.PerformAsync(() => Task.FromException(new InvalidOperationException())));
+        Assert.NotNull(model.Message);
+        Assert.Equal(validation, model.PromptMessage(prompt));
         Assert.Empty(helper.Sent("cancel"));
         Assert.Empty(helper.Sent("down"));
         Assert.Equal(0, credentials.Writes);

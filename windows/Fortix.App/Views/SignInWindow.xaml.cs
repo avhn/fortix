@@ -11,7 +11,7 @@ namespace Fortix.App.Views;
 /// </summary>
 /// <remarks>
 /// The window is bound to one prompt and never retargets: a newer request opens a new window.
-/// The typed secret lives only in the password box and is cleared on submit and on close.
+/// The typed secret is cleared when submission begins or the window closes.
 /// Closing the window without answering cancels the request and stops that attempt, so no
 /// credential request is ever left running unseen. The window stays open until that
 /// cancellation succeeds, whether it was asked for with the button, Escape, or the title bar.
@@ -143,7 +143,7 @@ public partial class SignInWindow : Window
     {
         Confirm.IsEnabled = !model.Busy && !dismissing && model.IsCurrent(Prompt) && (Prompt.IsCertificate ? Verified.IsChecked == true : Secret.SecurePassword.Length > 0);
         CancelButton.IsEnabled = !model.Busy && !dismissing;
-        Problem.Text = model.Message ?? Prompt.ValidationMessage ?? "";
+        Problem.Text = model.PromptMessage(Prompt) ?? "";
         Problem.Visibility = Problem.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
@@ -182,9 +182,7 @@ public partial class SignInWindow : Window
         }
         else
         {
-            var secret = Secret.Password;
-            Secret.Clear();
-            ok = await model.SubmitAnswerAsync(Prompt, secret, Prompt.IsPassword && Remember.IsChecked == true);
+            ok = await model.SubmitAnswerAsync(Prompt, TakeSecret, Prompt.IsPassword && Remember.IsChecked == true);
         }
         if (ok)
         {
@@ -194,6 +192,15 @@ public partial class SignInWindow : Window
         {
             Secret.Focus();
         }
+    }
+
+    /// <summary>Reads and clears the answer when the operation gate admits the submission.</summary>
+    /// <returns>The typed answer.</returns>
+    private string TakeSecret()
+    {
+        var secret = Secret.Password;
+        Secret.Clear();
+        return secret;
     }
 
     /// <summary>
