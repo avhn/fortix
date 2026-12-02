@@ -162,7 +162,8 @@ final class SharedProfilesTests: XCTestCase {
       (#"{"gateway":{"port":0}}"#, "gateway.port"), (#"{"realm":"not allowed"}"#, "realm"),
       (#"{"trusted_cert":"bad"}"#, "trusted_cert"), (#"{"mfa":{"digits":7}}"#, "mfa.digits"),
       (#"{"mfa":{"mode":"none","digits":6}}"#, "mfa.digits"),
-      (#"{"backend":"native","mfa":{"mode":"push"}}"#, "backend"),
+      (#"{"backend":"native","mfa":{"mode":"totp","period":0}}"#, "mfa.period"),
+      (#"{"backend":"openfortivpn","routes":{"exclude":["192.0.2.0/24"]}}"#, "routes.exclude"),
       (#"{"routes":{"include":[]}}"#, "routes.include"),
       (#"{"routes":{"include":["192.0.2.0/7"]}}"#, "routes.include[0]"),
       (#"{"routes":{"include":["2001:db8::/32"]}}"#, "routes.include[0]"),
@@ -180,7 +181,9 @@ final class SharedProfilesTests: XCTestCase {
       }
     }
     for profile in [
-      #"{"backend":"native"}"#, #"{"mfa":{"digits":8}}"#, #"{"routes":{"preserve_lan":false}}"#,
+      #"{"backend":"native"}"#, #"{"backend":"native","mfa":{"mode":"push"}}"#,
+      #"{"mfa":{"mode":"push"},"routes":{"exclude":["192.0.2.0/24"]}}"#,
+      #"{"mfa":{"digits":8}}"#, #"{"routes":{"preserve_lan":false}}"#,
       #"{"realm":""}"#, #"{"trusted_cert":""}"#, #"{"gateway":{"host":"192.0.2.10"}}"#,
     ] {
       XCTAssertNoThrow(try SharedProfiles.parse(Self.wrap(profile)), profile)

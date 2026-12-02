@@ -104,7 +104,6 @@
           <ComboBox x:Name="AlgorithmBox" ItemsSource="{x:Static vm:ProfileEditorViewModel.Algorithms}" DisplayMemberPath="Label" SelectedValuePath="Value"
                     SelectedValue="{Binding Editor.TotpAlgorithm}" />
         </StackPanel>
-        <TextBlock Text="{Binding Editor.NativeMfaNote}" Style="{StaticResource Note}" Visibility="{Binding Editor.NativeMfaNote, Converter={StaticResource VisibleWhenText}}" />
         <TextBlock Text="{Binding Editor.WindowsNote}" Style="{StaticResource Warning}" Visibility="{Binding Editor.WindowsNote, Converter={StaticResource VisibleWhenText}}"
                    AutomationProperties.LiveSetting="Polite" />
 

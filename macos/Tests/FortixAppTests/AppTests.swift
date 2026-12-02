@@ -64,7 +64,9 @@ final class AppTests: XCTestCase {
     XCTAssertEqual(changed.dns.domains, ["corp.example", "internal.example"])
     draft.profile.backend = "native"
     draft.profile.mfa.mode = "prompt"
-    XCTAssertThrowsError(try draft.value())
+    XCTAssertEqual(try draft.value().backend, "native")
+    draft.profile.backend = "openfortivpn"
+    XCTAssertEqual(try draft.value().backend, "openfortivpn")
   }
 
   /// TestDraftListRows trims, drops empty rows, normalizes wildcards, and reports problems per row.
@@ -143,7 +145,7 @@ final class AppTests: XCTestCase {
     draft.profile.dns.mode = "none"
     let result = try draft.value()
     XCTAssertEqual(result.mfa.mode, "prompt")
-    XCTAssertEqual(result.resolvedBackend, "openfortivpn")
+    XCTAssertEqual(result.resolvedBackend, "native")
     XCTAssertNil(result.mfa.digits)
     XCTAssertNil(result.mfa.period)
     XCTAssertNil(result.mfa.algorithm)
@@ -156,12 +158,14 @@ final class AppTests: XCTestCase {
   /// TestDraftExcludedRoutes saves excluded ranges for gateway mode and drops them for custom.
   func testDraftExcludedRoutes() throws {
     var profile = Fixture.profile
-    profile.backend = "native"
-    profile.mfa = .init(mode: "none")
+    profile.backend = nil
+    profile.mfa = .init(mode: "push")
     profile.routes = .init(mode: "gateway")
     var draft = ProfileDraft(profile: profile)
     draft.excludeRows = [.init(text: " 198.51.100.0/24 "), .init(text: "")]
-    XCTAssertEqual(try draft.value().routes.exclude, ["198.51.100.0/24"])
+    let result = try draft.value()
+    XCTAssertEqual(result.resolvedBackend, "native")
+    XCTAssertEqual(result.routes.exclude, ["198.51.100.0/24"])
     draft.excludeRows = [.init(text: "198.51.100.1/24")]
     XCTAssertFalse(draft.excludeProblems.isEmpty)
     XCTAssertThrowsError(try draft.value())

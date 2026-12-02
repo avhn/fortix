@@ -1,6 +1,7 @@
 package helper
 
 import (
+	"context"
 	"errors"
 	"reflect"
 	"testing"
@@ -192,6 +193,52 @@ func TestChallengeSIDBinding(t *testing.T) {
 				t.Fatal("another SID reached the actor")
 			}
 		}
+	}
+}
+
+// TestWindowsSecondChallengeRejectsOtherSID checks that rotating a native code ask preserves its owner.
+func TestWindowsSecondChallengeRejectsOtherSID(t *testing.T) {
+	registry := sidRegistry{}
+	owner, _ := registry.register("S-1-5-21-1-2-3-1001")
+	other, _ := registry.register("S-1-5-21-1-2-3-1002")
+	system, _ := registry.register("S-1-5-18")
+	origin := &connection{uid: owner}
+	a := brokerActor(t)
+	a.server.ctx = context.Background()
+	a.origin, a.ownerUID = origin, owner
+	first, second := codeAsk(a), codeAsk(a)
+	second.request.Seq++
+	go a.run()
+	t.Cleanup(func() {
+		a.call(controlInput{op: "retire"})
+		<-a.done
+	})
+
+	for _, ask := range []*pendingPIN{first, second} {
+		if r := a.call(controlInput{op: "ask", attempt: ask.request.Generation, ask: ask}); r.code != "" || ask.id == "" {
+			t.Fatal("code challenge was not issued")
+		}
+		answer := protocol.Request{ID: "1", Op: "answer", ChallengeID: ask.id, Secret: "1234"}
+		if ask == second {
+			if ask.id == first.id {
+				t.Fatal("second code challenge reused the first ID")
+			}
+			for _, uid := range []uint32{other, system} {
+				peer := &connection{uid: uid, peer: Peer{Privileged: true}}
+				for _, op := range []string{"answer", "cancel"} {
+					request := answer
+					request.Op = op
+					result := a.server.dispatchWindows(peer, request)
+					if result.Error == nil || result.Error.Code != protocol.Unauthorized {
+						t.Fatalf("another SID was not refused for %s on second challenge", op)
+					}
+				}
+			}
+		}
+		if result := a.server.dispatchWindows(origin, answer); result.Error != nil {
+			t.Fatal("owner's answer was refused")
+		}
+		ask.discardReply()
 	}
 }
 

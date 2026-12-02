@@ -85,11 +85,18 @@ func TestIPv4PacketGate(t *testing.T) {
 	}
 }
 
-// TestBackendCredentialCancellation verifies unsupported profiles never start, and a
-// cancelled broker request terminates without dialing or allocating a kernel device.
+// TestBackendCredentialCancellation verifies every native MFA mode can start and
+// can cancel at the password request without dialing or allocating a device.
 func TestBackendCredentialCancellation(t *testing.T) {
-	p := profile.Profile{SchemaVersion: 1, ID: "fixture", Name: "Fixture", Backend: "native", Username: "fixture", Gateway: profile.Gateway{Host: "gateway.test"}}
-	p.ApplyDefaults()
+	for _, mode := range []string{"none", "push", "prompt", "totp", "static"} {
+		t.Run(mode, func(t *testing.T) { testBackendCredentialCancellation(t, mode) })
+	}
+}
+
+// testBackendCredentialCancellation exercises an admitted native mode without providing a password.
+func testBackendCredentialCancellation(t *testing.T, mode string) {
+	t.Helper()
+	p := profile.Profile{SchemaVersion: 1, ID: "fixture", Name: "Fixture", Backend: "native", Username: "fixture", Gateway: profile.Gateway{Host: "gateway.test"}, MFA: profile.MFA{Mode: mode}}
 	implementation := NewBackend(BackendOptions{})
 	attempt := backend.Attempt{Profile: p.ID, Generation: 1, Config: backend.Config{Profile: p}, Hooks: backend.Hooks{RegisterLink: func(context.Context, backend.LinkIdentity) error { return errors.New("unexpected registration") }}}
 	tunnel, err := implementation.Start(context.Background(), attempt)
@@ -98,7 +105,7 @@ func TestBackendCredentialCancellation(t *testing.T) {
 	}
 	request := <-tunnel.Events()
 	challenge, ok := request.(backend.CredentialRequested)
-	if !ok {
+	if !ok || challenge.Request.Kind != backend.Password {
 		t.Fatalf("missing password request: %T", request)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -116,9 +123,5 @@ func TestBackendCredentialCancellation(t *testing.T) {
 	}
 	if err := tunnel.(*Tunnel).Release(context.Background()); err != nil {
 		t.Fatal(err)
-	}
-	attempt.Config.Profile.MFA.Mode = "push"
-	if _, err := implementation.Start(context.Background(), attempt); err == nil {
-		t.Fatal("native MFA accepted")
 	}
 }

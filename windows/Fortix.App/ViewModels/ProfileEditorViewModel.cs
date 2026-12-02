@@ -78,7 +78,7 @@ public sealed class ProfileEditorViewModel : ObservableObject
     /// <summary>The message for an empty required field the file did not supply.</summary>
     public const string RequiredFromFile = "Required. Not in the imported file.";
 
-    /// <summary>Second-factor and backend choices that the Windows helper refuses are labelled as such.</summary>
+    /// <summary>Labels backend choices that the Windows helper refuses.</summary>
     private const string NotOnWindows = " (not available on Windows)";
 
     /// <summary>The imported profile, or null for ordinary editing.</summary>
@@ -149,18 +149,18 @@ public sealed class ProfileEditorViewModel : ObservableObject
     public static IReadOnlyList<Choice> Backends { get; } =
     [
         new("automatic", "Automatic"),
-        new("native", "Native (password only)"),
-        new("openfortivpn", "openfortivpn (2FA support)" + NotOnWindows),
+        new("native", "Native"),
+        new("openfortivpn", "openfortivpn" + NotOnWindows),
     ];
 
     /// <summary>Gets the second-factor choices.</summary>
     public static IReadOnlyList<Choice> MfaModes { get; } =
     [
         new("none", "None"),
-        new("push", "Push" + NotOnWindows),
-        new("prompt", "Code prompt" + NotOnWindows),
-        new("totp", "TOTP" + NotOnWindows),
-        new("static", "Static code" + NotOnWindows),
+        new("push", "Push"),
+        new("prompt", "Code prompt"),
+        new("totp", "TOTP"),
+        new("static", "Static code"),
     ];
 
     /// <summary>Gets the TOTP algorithm choices.</summary>
@@ -332,10 +332,7 @@ public sealed class ProfileEditorViewModel : ObservableObject
     /// <summary>Gets the list-level problem of split DNS domains, or null.</summary>
     public string? DomainsListProblem { get; private set; }
 
-    /// <summary>Gets the note when native is combined with a second factor, or null.</summary>
-    public string? NativeMfaNote { get; private set; }
-
-    /// <summary>Gets the Windows helper's refusal for this backend and second factor, or null.</summary>
+    /// <summary>Gets the Windows helper's refusal for this backend, or null.</summary>
     public string? WindowsNote { get; private set; }
 
     /// <summary>Gets the warning when a merge changes the gateway, or null.</summary>
@@ -562,19 +559,16 @@ public sealed class ProfileEditorViewModel : ObservableObject
         HasListProblems = RoutesListProblem is not null || ExcludeListProblem is not null || DomainsListProblem is not null ||
             RouteRows.Concat(ExcludeRows).Concat(DomainRows).Any(r => r.Problem is not null);
 
-        var resolved = new Profile { Backend = Backend == "automatic" ? null : Backend, Mfa = new Mfa { Mode = MfaMode } };
-        NativeMfaNote = ProfileText.ResolvedBackend(resolved) == "native" && MfaMode != "none"
-            ? "Native does not support a second factor. Select Automatic or openfortivpn." : null;
-        WindowsNote = ProfileText.WindowsUnavailableReason(resolved);
         GatewayChangeWarning = GatewayChange();
 
         var check = Build();
         ProfileRules.ApplyDefaults(check);
+        WindowsNote = ProfileRules.WindowsUnavailableReason(check);
         ProblemsText = string.Join(Environment.NewLine, ProfileRules.Problems(check));
         foreach (var derived in new[]
         {
             nameof(IdNote), nameof(NameNote), nameof(HostNote), nameof(UsernameNote), nameof(RoutesListProblem),
-            nameof(ExcludeListProblem), nameof(DomainsListProblem), nameof(HasListProblems), nameof(CanSave), nameof(NativeMfaNote),
+            nameof(ExcludeListProblem), nameof(DomainsListProblem), nameof(HasListProblems), nameof(CanSave),
             nameof(WindowsNote), nameof(GatewayChangeWarning), nameof(ProblemsText), nameof(ShowProblems), nameof(IsTotp),
             nameof(IsCustomRoutes), nameof(ShowExcludes), nameof(IsFullTunnel), nameof(IsSplitDns), nameof(IsExisting),
             nameof(IdEditable), nameof(Title), nameof(TrustedCertText),

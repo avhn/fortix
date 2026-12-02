@@ -83,17 +83,27 @@ public sealed class ProfileVectorTests
         Assert.Throws<ProfileDecodeException>(() => ProfileCodec.Decode(Encoding.UTF8.GetBytes(input)));
 
     /// <summary>
-    /// The Windows helper refuses MFA first, then any backend other than native.
+    /// Windows permits all MFA modes with native but still refuses openfortivpn.
     /// </summary>
-    [Fact]
-    public void WindowsAvailability()
+    /// <param name="mode">The profile's MFA mode.</param>
+    [Theory]
+    [InlineData("none")]
+    [InlineData("push")]
+    [InlineData("prompt")]
+    [InlineData("totp")]
+    [InlineData("static")]
+    public void WindowsAvailability(string mode)
     {
         var profile = ProfileCodec.Decode("{\"schema_version\":1,\"id\":\"work\",\"name\":\"Work\",\"gateway\":{\"host\":\"vpn.example.com\"},\"username\":\"alice\"}"u8);
+        profile.Backend = null;
+        profile.Mfa.Mode = mode;
+        ProfileRules.ApplyDefaults(profile);
+        Assert.Equal("native", profile.Backend);
+        Assert.Empty(ProfileRules.Problems(profile));
         Assert.Null(ProfileRules.WindowsUnavailableReason(profile));
         profile.Backend = "openfortivpn";
+        ProfileRules.ApplyDefaults(profile);
         Assert.Equal("openfortivpn is not available on Windows; use the native backend", ProfileRules.WindowsUnavailableReason(profile));
-        profile.Mfa.Mode = "prompt";
-        Assert.Equal("MFA profiles are not available on Windows", ProfileRules.WindowsUnavailableReason(profile));
     }
 
     /// <summary>

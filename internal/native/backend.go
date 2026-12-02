@@ -51,7 +51,7 @@ func NewBackend(options BackendOptions) *Backend {
 }
 
 // Start validates the attempt and launches one asynchronous credential/login worker.
-// Native MFA is rejected before dialing and never falls back to another backend.
+// Native handles the configured MFA mode without falling back to another backend.
 // RegisterLink is mandatory so an allocated device is durably owned before use.
 func (b *Backend) Start(ctx context.Context, attempt backend.Attempt) (backend.Tunnel, error) {
 	if err := ctx.Err(); err != nil {
@@ -62,7 +62,7 @@ func (b *Backend) Start(ctx context.Context, attempt backend.Attempt) (backend.T
 	if err := p.Validate(); err != nil {
 		return nil, err
 	}
-	if p.Backend != "native" || p.MFA.Mode != "none" || attempt.Profile != p.ID || attempt.Generation == 0 || attempt.Hooks.RegisterLink == nil || b.options.StopTimeout <= 0 {
+	if p.Backend != "native" || attempt.Profile != p.ID || attempt.Generation == 0 || attempt.Hooks.RegisterLink == nil || b.options.StopTimeout <= 0 {
 		return nil, errors.New("invalid native attempt")
 	}
 	return b.newTunnel(ctx, attempt, p)

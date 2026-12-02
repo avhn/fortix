@@ -281,7 +281,8 @@ func TestSharePartialValidation(t *testing.T) {
 		{`{"mfa":{"period":14}}`, "mfa.period"}, {`{"mfa":{"period":121}}`, "mfa.period"},
 		{`{"mfa":{"algorithm":"sha1"}}`, "mfa.algorithm"},
 		{`{"mfa":{"mode":"none","digits":6}}`, "mfa.digits"},
-		{`{"backend":"native","mfa":{"mode":"push"}}`, "backend"},
+		{`{"backend":"native","mfa":{"mode":"totp","period":0}}`, "mfa.period"},
+		{`{"backend":"openfortivpn","mfa":{"mode":"push"},"routes":{"exclude":["192.0.2.0/24"]}}`, "routes.exclude"},
 		{`{"routes":{"mode":""}}`, "routes.mode"}, {`{"routes":{"mode":"other"}}`, "routes.mode"},
 		{`{"routes":{"include":[]}}`, "routes.include"},
 		{`{"routes":{"mode":"gateway","include":[]}}`, "routes.include"},
@@ -308,7 +309,11 @@ func TestSharePartialValidation(t *testing.T) {
 			}
 		})
 	}
-	for _, text := range []string{`{"backend":"native"}`, `{"mfa":{"digits":8}}`, `{"routes":{"preserve_lan":false}}`, `{"realm":""}`, `{"trusted_cert":""}`} {
+	for _, text := range []string{
+		`{"backend":"native"}`, `{"backend":"native","mfa":{"mode":"push"}}`, `{"mfa":{"digits":8}}`,
+		`{"mfa":{"mode":"push"},"routes":{"exclude":["192.0.2.0/24"]}}`,
+		`{"routes":{"preserve_lan":false}}`, `{"realm":""}`, `{"trusted_cert":""}`,
+	} {
 		if _, err := Parse(shareInput(text)); err != nil {
 			t.Fatalf("valid partial %s rejected: %v", text, err)
 		}

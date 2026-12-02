@@ -97,18 +97,14 @@ public sealed class StalePromptException : Exception
 public static class ProfileText
 {
     /// <summary>
-    /// Returns the backend the helper will use, resolving an automatic choice from the MFA mode.
+    /// Returns the backend the helper will use, defaulting an automatic choice to native.
     /// </summary>
     /// <param name="profile">The profile.</param>
     /// <returns>native or openfortivpn.</returns>
     public static string ResolvedBackend(Fortix.Core.Profiles.Profile profile)
     {
         ArgumentNullException.ThrowIfNull(profile);
-        if (!string.IsNullOrEmpty(profile.Backend))
-        {
-            return profile.Backend;
-        }
-        return profile.Mfa.Mode is "" or "none" ? "native" : "openfortivpn";
+        return string.IsNullOrEmpty(profile.Backend) ? "native" : profile.Backend;
     }
 
     /// <summary>

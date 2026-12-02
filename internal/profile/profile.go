@@ -88,7 +88,7 @@ var (
 func ValidID(id string) bool { return idPattern.MatchString(id) }
 
 // ApplyDefaults fills omitted backend, port, MFA, routing, and DNS settings in place.
-// Password-only profiles resolve to native; second-factor modes resolve to openfortivpn.
+// Omitted backends resolve to native for every MFA mode.
 // It preserves explicit backend choices, false, and TOTP values and never fails.
 func (p *Profile) ApplyDefaults() {
 	if p == nil {
@@ -101,10 +101,7 @@ func (p *Profile) ApplyDefaults() {
 		p.MFA.Mode = "none"
 	}
 	if p.Backend == "" {
-		p.Backend = "openfortivpn"
-		if p.MFA.Mode == "none" {
-			p.Backend = "native"
-		}
+		p.Backend = "native"
 	}
 	if p.MFA.Mode == "totp" {
 		if p.MFA.Digits == nil {
@@ -150,9 +147,6 @@ func (p *Profile) Validate() error {
 	}
 	if p.Backend != "" && p.Backend != "native" && p.Backend != "openfortivpn" {
 		add("backend", "must be native or openfortivpn")
-	}
-	if p.Backend == "native" && p.MFA.Mode != "none" {
-		add("backend", "native requires mfa.mode none; use openfortivpn for second factors")
 	}
 	if addr, err := netip.ParseAddr(p.Gateway.Host); err != nil || addr.Zone() != "" {
 		if !validDNSName(p.Gateway.Host) {

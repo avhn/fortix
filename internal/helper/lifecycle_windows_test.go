@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -138,17 +139,52 @@ func TestWindowsUpRefusal(t *testing.T) {
 			n := &windowsNetworkFake{}
 			s := &Server{store: store, opts: Options{Network: n}, actors: map[string]*supervisor{}, challenges: map[string]*challengeRoute{}}
 			result := s.dispatchWindows(&connection{uid: 1}, protocol.Request{ID: "1", Op: "up", Profile: "work"})
-			want := openfortivpnUnavailable
-			if mode != "none" {
-				want = "MFA profiles are not available on Windows"
-			}
-			if result.Error == nil || result.Error.Message != want || len(s.actors) != 0 || len(s.challenges) != 0 || len(n.calls) != 0 {
+			if result.Error == nil || result.Error.Code != protocol.Invalid || result.Error.Message != openfortivpnUnavailable || len(s.actors) != 0 || len(s.challenges) != 0 || len(n.calls) != 0 {
 				t.Fatalf("unsupported profile passed admission: %+v", result)
 			}
 		})
 	}
 	if _, err := (openfortivpnBackend{}).Start(context.Background(), backend.Attempt{}); err == nil || err.Error() != openfortivpnUnavailable {
 		t.Fatal("external backend did not refuse")
+	}
+}
+
+// TestWindowsNativeMFAAdmission checks that a stored MFA profile reaches native credential setup.
+func TestWindowsNativeMFAAdmission(t *testing.T) {
+	store := &Store{dir: windowsTestDirectory(t)}
+	if _, err := store.Put([]byte(`{"schema_version":1,"id":"work","name":"Work","gateway":{"host":"vpn.example.com"},"username":"jane.doe","mfa":{"mode":"push"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{
+		store: store, stateDir: windowsTestDirectory(t), logDir: windowsTestDirectory(t),
+		opts:   Options{Network: NoNetwork{}, Logger: slog.Default(), Backends: map[string]backend.Backend{"native": defaultNativeBackend(false)}},
+		actors: make(map[string]*supervisor), challenges: make(map[string]*challengeRoute),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.ctx = ctx
+	t.Cleanup(func() {
+		cancel()
+		if a := s.actor("work"); a != nil {
+			select {
+			case <-a.done:
+			case <-time.After(3 * time.Second):
+				t.Error("native actor did not stop")
+			}
+		}
+	})
+	origin := &connection{uid: 1, open: true, events: make(chan protocol.Event, 1)}
+	result := s.dispatchWindows(origin, protocol.Request{ID: "1", Op: "up", Profile: "work"})
+	if result.Error != nil {
+		t.Fatalf("native MFA refused: %+v", result.Error)
+	}
+	// Do not answer the password ask, so the transport never dials the gateway.
+	select {
+	case e := <-origin.events:
+		if e.Type != "challenge" || e.Kind != string(backend.Password) || e.Profile != "work" {
+			t.Fatalf("unexpected first event: %+v", e)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("native MFA did not request a password")
 	}
 }
 

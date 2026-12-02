@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/avhn/fortix/internal/backend"
+	"github.com/avhn/fortix/internal/profile"
 )
 
 // nativeNegotiating returns an authenticated native attempt without touching the host.
@@ -142,9 +143,15 @@ func TestNativeIncompleteMetadata(t *testing.T) {
 	}
 }
 
-// TestCodeAnswerRestoresAuthBudget checks that only broker asks enter a human wait.
+// TestCodeAnswerRestoresAuthBudget checks that only broker asks enter a human wait
+// when a push profile uses the default backend.
 func TestCodeAnswerRestoresAuthBudget(t *testing.T) {
-	s, _ := apply(t, New("work", Options{Backend: "native", MFAMode: "push"}), Up, Starting)
+	p := profile.Profile{ID: "work", MFA: profile.MFA{Mode: "push"}}
+	p.ApplyDefaults()
+	s, _ := apply(t, New(p.ID, Options{Backend: p.Backend, MFAMode: p.MFA.Mode}), Up, Starting)
+	if !s.PushPermit {
+		t.Fatal("defaulted push profile did not receive a native permit")
+	}
 	for i := range 3 {
 		e := input(s, Output)
 		e.Observation = backend.CredentialRequested{Request: backend.Request{Kind: backend.Code}}

@@ -384,15 +384,21 @@ public sealed class AppViewModelTests
         mfa.Mfa.Mode = "push";
         var openfortivpn = Sample("ofv");
         openfortivpn.Backend = "openfortivpn";
+        openfortivpn.Mfa.Mode = "push";
         helper.Add(mfa);
         helper.Add(openfortivpn);
         helper.Add(Sample());
         var model = await Connected(helper);
-        Assert.Equal(ProfileRules.WindowsMfaUnavailable, model.Rows.Single(r => r.Id == "mfa").UnavailableReason);
-        Assert.Equal(ProfileRules.WindowsOpenfortivpnUnavailable, model.Rows.Single(r => r.Id == "ofv").UnavailableReason);
-        Assert.False(model.Rows.Single(r => r.Id == "mfa").CanConnect);
+        var nativeRow = model.Rows.Single(r => r.Id == "mfa");
+        Assert.Equal("vpn.example.com:443 | native", nativeRow.Endpoint);
+        Assert.Null(nativeRow.UnavailableReason);
+        Assert.True(nativeRow.CanConnect);
+        var externalRow = model.Rows.Single(r => r.Id == "ofv");
+        Assert.Equal(ProfileRules.WindowsOpenfortivpnUnavailable, externalRow.UnavailableReason);
+        Assert.False(externalRow.CanConnect);
         await model.ConnectAllAsync();
-        Assert.Equal("work", (string?)Assert.Single(helper.Sent("up"))["profile"]);
+        var requested = helper.Sent("up").Select(request => (string?)request["profile"]);
+        Assert.Equal(new[] { "mfa", "work" }, requested.OrderBy(id => id, StringComparer.Ordinal));
     }
 
     /// <summary>

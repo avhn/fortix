@@ -398,14 +398,12 @@ public enum SharedProfiles {
   }
 
   /// ApplyingDefaults fills omitted port, MFA, backend, TOTP, routing, and DNS settings.
-  /// Explicit values, including invalid ones and explicit false, are preserved.
+  /// The backend defaults to native; explicit choices and explicit false are preserved.
   static func applyingDefaults(_ base: VPNProfile) -> VPNProfile {
     var profile = base
     if profile.gateway.port == nil || profile.gateway.port == 0 { profile.gateway.port = 443 }
     if profile.mfa.mode.isEmpty { profile.mfa.mode = "none" }
-    if profile.backend == nil || profile.backend == "" {
-      profile.backend = profile.mfa.mode == "none" ? "native" : "openfortivpn"
-    }
+    profile.backend = profile.resolvedBackend
     if profile.mfa.mode == "totp" {
       profile.mfa.digits = profile.mfa.digits ?? 6
       profile.mfa.period = profile.mfa.period ?? 30

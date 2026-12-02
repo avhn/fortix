@@ -12,9 +12,9 @@ namespace Fortix.App.Views;
 /// </summary>
 public partial class MainWindow : Window
 {
-    /// <summary>Explains why second factors are unavailable, using the helper's own refusal.</summary>
+    /// <summary>Explains which backend supports connections on Windows.</summary>
     public static readonly string MfaNote =
-        "Password-only profiles use the native backend. " + ProfileRules.WindowsMfaUnavailable + ", and " + ProfileRules.WindowsOpenfortivpnUnavailable + ".";
+        "The native backend supports passwords and second factors. " + ProfileRules.WindowsOpenfortivpnUnavailable + ".";
 
     /// <summary>
     /// Creates the window over the shared models.

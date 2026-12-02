@@ -103,6 +103,8 @@ func profileVectors() (any, error) {
 		{"totp-defaults", with(map[string]any{"mfa": map[string]any{"mode": "totp"}})},
 		{"totp-explicit", with(map[string]any{"backend": "openfortivpn", "mfa": map[string]any{"mode": "totp", "digits": 8, "period": 120, "algorithm": "SHA512"}})},
 		{"push", with(map[string]any{"mfa": map[string]any{"mode": "push"}})},
+		{"prompt", with(map[string]any{"mfa": map[string]any{"mode": "prompt"}})},
+		{"static", with(map[string]any{"mfa": map[string]any{"mode": "static"}})},
 		{"custom-routes", routes(map[string]any{"mode": "custom", "include": []string{"10.0.0.0/8", "192.0.2.0/24", "198.51.100.7/32"}})},
 		{"ipv4-gateway", host("192.0.2.10")},
 		{"ipv6-gateway", host("2001:db8::1")},

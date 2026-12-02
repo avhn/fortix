@@ -48,9 +48,6 @@ public static class ProfileRules
     /// <summary>The largest number of excluded ranges; each one can split pushed routes further.</summary>
     public const int MaxExclude = 64;
 
-    /// <summary>The refusal the Windows helper returns for profiles that need a second factor.</summary>
-    public const string WindowsMfaUnavailable = "MFA profiles are not available on Windows";
-
     /// <summary>The refusal the Windows helper returns for the openfortivpn backend.</summary>
     public const string WindowsOpenfortivpnUnavailable = "openfortivpn is not available on Windows; use the native backend";
 
@@ -79,7 +76,7 @@ public static class ProfileRules
     /// Fills omitted port, MFA, backend, TOTP, routing, and DNS settings in place.
     /// </summary>
     /// <remarks>
-    /// Password-only profiles resolve to native and second-factor modes to openfortivpn.
+    /// Omitted backends resolve to native for every MFA mode.
     /// Explicit backend choices, explicit false, and supplied TOTP values are preserved.
     /// </remarks>
     /// <param name="profile">The profile to complete.</param>
@@ -96,7 +93,7 @@ public static class ProfileRules
         }
         if (string.IsNullOrEmpty(profile.Backend))
         {
-            profile.Backend = profile.Mfa.Mode == "none" ? "native" : "openfortivpn";
+            profile.Backend = "native";
         }
         if (profile.Mfa.Mode == "totp")
         {
@@ -159,10 +156,6 @@ public static class ProfileRules
         {
             Add("backend", "must be native or openfortivpn");
         }
-        if (backend == "native" && profile.Mfa.Mode != "none")
-        {
-            Add("backend", "native requires mfa.mode none; use openfortivpn for second factors");
-        }
         if (!NetAddress.IsUnscopedAddress(profile.Gateway.Host) && !ValidDnsName(profile.Gateway.Host))
         {
             Add("gateway.host", "must be a DNS hostname or an unscoped IP literal");
@@ -191,21 +184,13 @@ public static class ProfileRules
     }
 
     /// <summary>
-    /// Returns the Windows helper's refusal for a stored profile, or null when it can connect.
+    /// Returns the Windows helper's refusal for an unsupported backend, or null for native.
     /// </summary>
-    /// <remarks>
-    /// The Windows helper has no openfortivpn runtime and no second-factor support, so it refuses
-    /// such profiles at connect time. The MFA check comes first, matching the helper.
-    /// </remarks>
     /// <param name="profile">A defaulted profile.</param>
     /// <returns>The exact helper message, or null.</returns>
     public static string? WindowsUnavailableReason(Profile profile)
     {
         ArgumentNullException.ThrowIfNull(profile);
-        if (profile.Mfa.Mode != "none")
-        {
-            return WindowsMfaUnavailable;
-        }
         return profile.Backend == "native" ? null : WindowsOpenfortivpnUnavailable;
     }
 

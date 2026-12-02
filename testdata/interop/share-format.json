@@ -758,13 +758,33 @@
       }
     },
     {
-      "name": "invalid-mfa",
+      "name": "native-mfa",
       "document": "{\"format\":\"fortix-profile\",\"version\":1,\"profiles\":[{\"backend\":\"native\",\"mfa\":{\"mode\":\"push\"}}]}",
+      "drafts": [
+        {
+          "backend": "native",
+          "mfa": {
+            "mode": "push"
+          }
+        }
+      ],
+      "missing": [
+        [
+          "id",
+          "name",
+          "gateway.host",
+          "username"
+        ]
+      ]
+    },
+    {
+      "name": "invalid-mfa",
+      "document": "{\"format\":\"fortix-profile\",\"version\":1,\"profiles\":[{\"backend\":\"native\",\"mfa\":{\"mode\":\"totp\",\"period\":0}}]}",
       "error": {
         "errors": [
           {
-            "field": "backend",
-            "message": "native requires mfa.mode none; use openfortivpn for second factors"
+            "field": "mfa.period",
+            "message": "must be 15..120"
           }
         ]
       }
@@ -784,14 +804,26 @@
     {
       "name": "exclude-implied-backend",
       "document": "{\"format\":\"fortix-profile\",\"version\":1,\"profiles\":[{\"mfa\":{\"mode\":\"push\"},\"routes\":{\"exclude\":[\"192.0.2.0/24\"]}}]}",
-      "error": {
-        "errors": [
-          {
-            "field": "routes.exclude",
-            "message": "requires the native backend"
+      "drafts": [
+        {
+          "mfa": {
+            "mode": "push"
+          },
+          "routes": {
+            "exclude": [
+              "192.0.2.0/24"
+            ]
           }
+        }
+      ],
+      "missing": [
+        [
+          "id",
+          "name",
+          "gateway.host",
+          "username"
         ]
-      }
+      ]
     }
   ],
   "complete": [
@@ -831,6 +863,36 @@
         "schema_version": 1,
         "id": "work",
         "name": "Work",
+        "backend": "native",
+        "gateway": {
+          "host": "vpn.example.com",
+          "port": 443
+        },
+        "username": "alice",
+        "mfa": {
+          "mode": "totp",
+          "digits": 6,
+          "period": 30,
+          "algorithm": "SHA1"
+        },
+        "routes": {
+          "mode": "gateway",
+          "preserve_lan": true
+        },
+        "dns": {
+          "mode": "none"
+        }
+      }
+    },
+    {
+      "name": "legacy-mfa",
+      "document": "{\"format\":\"fortix-profile\",\"version\":1,\"profiles\":[{\"id\":\"work\",\"name\":\"Work\",\"gateway\":{\"host\":\"vpn.example.com\"},\"backend\":\"openfortivpn\",\"mfa\":{\"mode\":\"totp\"}}]}",
+      "username": "alice",
+      "id": "",
+      "profile": {
+        "schema_version": 1,
+        "id": "work",
+        "name": "Work",
         "backend": "openfortivpn",
         "gateway": {
           "host": "vpn.example.com",
@@ -845,6 +907,36 @@
         },
         "routes": {
           "mode": "gateway",
+          "preserve_lan": true
+        },
+        "dns": {
+          "mode": "none"
+        }
+      }
+    },
+    {
+      "name": "exclude-implied-backend",
+      "document": "{\"format\":\"fortix-profile\",\"version\":1,\"profiles\":[{\"name\":\"Office\",\"gateway\":{\"host\":\"vpn.example.com\"},\"mfa\":{\"mode\":\"push\"},\"routes\":{\"exclude\":[\"192.0.2.0/24\"]}}]}",
+      "username": "alice",
+      "id": "office",
+      "profile": {
+        "schema_version": 1,
+        "id": "office",
+        "name": "Office",
+        "backend": "native",
+        "gateway": {
+          "host": "vpn.example.com",
+          "port": 443
+        },
+        "username": "alice",
+        "mfa": {
+          "mode": "push"
+        },
+        "routes": {
+          "mode": "gateway",
+          "exclude": [
+            "192.0.2.0/24"
+          ],
           "preserve_lan": true
         },
         "dns": {

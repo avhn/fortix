@@ -355,7 +355,7 @@ private struct LogView: View {
   }
 }
 
-/// SettingsView makes installation, optional 2FA support, login-item enrollment, and removal explicit.
+/// SettingsView makes installation, optional backend setup, login-item enrollment, and removal explicit.
 private struct SettingsView: View {
   /// Model enforces serialized operations and verified clean shutdown before uninstall.
   @ObservedObject var model: AppModel
@@ -410,11 +410,11 @@ private struct SettingsView: View {
           }.disabled(model.busy)
         }
       }
-      Section("Optional 2FA support") {
+      Section("Optional openfortivpn backend") {
         Text(
-          "Password-only profiles use the native backend. To use push or codes, install openfortivpn separately, then choose its binary to add 2FA support."
+          "Automatic uses the native backend. To keep using openfortivpn, install it separately and choose its binary here."
         )
-        Button("Add 2FA support...") { chooseBackend() }
+        Button("Add openfortivpn...") { chooseBackend() }
           .disabled(!installation.isInApplications || !model.reachable || model.busy)
       }
       Section("Uninstall") {
@@ -454,7 +454,7 @@ private struct SettingsView: View {
       model.perform {
         try await installation.addMFASupport(binary: url)
         model.message =
-          "2FA backend installed. Select openfortivpn or Automatic in the profile editor."
+          "openfortivpn installed. Select openfortivpn in the profile editor to use it."
       }
     }
   }

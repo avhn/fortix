@@ -83,7 +83,7 @@ public sealed class ProfileEditorTests
     }
 
     /// <summary>
-    /// Second-factor modes explain that Windows cannot use them and that native has none.
+    /// Only openfortivpn shows a Windows refusal in the editor, even with MFA selected.
     /// </summary>
     [Fact]
     public void WindowsLimitsAreShown()
@@ -91,12 +91,15 @@ public sealed class ProfileEditorTests
         var editor = new ProfileEditorViewModel(AppViewModelTests.Sample(), []);
         Assert.True(editor.CanForgetPassword);
         Assert.False(editor.IdEditable);
-        Assert.Null(editor.WindowsNote);
         editor.MfaMode = "push";
-        Assert.Equal(ProfileRules.WindowsMfaUnavailable, editor.WindowsNote);
+        Assert.Null(editor.WindowsNote);
+        Assert.True(editor.CanSave);
         editor.Backend = "native";
-        Assert.NotNull(editor.NativeMfaNote);
-        Assert.All(ProfileEditorViewModel.MfaModes.Skip(1), c => Assert.EndsWith("(not available on Windows)", c.Label, StringComparison.Ordinal));
+        Assert.Null(editor.WindowsNote);
+        Assert.True(editor.CanSave);
+        Assert.Equal("push", editor.Value().Mfa.Mode);
+        editor.Backend = "openfortivpn";
+        Assert.Equal(ProfileRules.WindowsOpenfortivpnUnavailable, editor.WindowsNote);
     }
 
     /// <summary>
