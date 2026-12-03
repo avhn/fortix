@@ -120,21 +120,26 @@ Bounded HTTP responses accept only `identity` content coding. Every
 `Content-Encoding` field is checked case-insensitively, ignoring HTTP whitespace
 around each comma-separated token and skipping empty elements. If present,
 `Transfer-Encoding` must be one `chunked` value with no `Content-Length` field.
-Unsupported codings and invalid transfer framing are rejected before response
-classification.
+Identical repeated `Content-Length` fields count as one; conflicting lengths
+reject the reply before classification, but parsed login headers can still
+supply a cookie for logout. Unsupported codings and other invalid transfer
+framing are also rejected before classification.
 
 Success requires HTTP 200 and one usable `SVPNCOOKIE` in the response headers,
 without duplicates. The cookie must contain nonempty cookie-octets, optionally
-wrapped in one matched quote pair, and is sent back in its original representation.
+wrapped in one matched quote pair, and preserves that quoting when sent back.
+Only SP and HTAB are trimmed around cookie and attribute names and values.
 `Expires` uses the RFC 6265 cookie-date format, including common legacy date
-spellings. A past `Expires` or nonpositive `Max-Age` cannot establish a session;
-malformed, duplicate, or contradictory expiry directives reject the reply.
-If present, `Domain` must match the configured gateway host case-insensitively,
-ignoring one leading dot. DNS suffixes must match at a label boundary; IP literals
-must match exactly. `Path`, if present, must be `/`, `/remote`, or `/remote/`.
-An out-of-scope cookie is never sent, including for logout. Any `SVPNCOOKIE` in a
-`Set-Cookie` trailer rejects the reply. For a reply carrying a usable cookie,
-commas, ampersands, CR, and LF delimit segments throughout the bounded body.
+spellings. A past `Expires` or nonpositive `Max-Age` cannot establish a session.
+With an empty value, it is a clearing directive regardless of `Domain` or `Path`.
+Malformed, duplicate, or contradictory expiry directives still reject the reply.
+For a nonempty cookie, `Domain`, if present, must match the configured
+gateway host case-insensitively, ignoring one leading dot. DNS suffixes must
+match at a label boundary; IP literals must match exactly. `Path`, if present,
+must be `/`, `/remote`, or `/remote/`. An out-of-scope cookie is never sent,
+including for logout. Any `SVPNCOOKIE` in a `Set-Cookie` trailer rejects the
+reply. For a reply carrying a usable cookie, commas, ampersands, CR, and LF
+delimit segments throughout the bounded body.
 Each segment is trimmed of ASCII whitespace and any leading UTF-8 BOMs. The key
 is the text before the first `=`, matched case-insensitively after trimming ASCII
 whitespace around it. A `tokeninfo`, `reqid`, `magic`, `polid`, `chal_msg`, or

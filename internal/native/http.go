@@ -207,11 +207,14 @@ func (w *wireHTTP) request(ctx context.Context, path, cookie string, limit int64
 	return w.reply(ctx, path, limit)
 }
 
+// httpOWS is the optional whitespace allowed in HTTP header values.
+const httpOWS = " \t"
+
 // identityEncoding admits only identity codings and ignores empty HTTP list elements.
 func identityEncoding(fields http.Header) bool {
 	for _, field := range fields.Values("Content-Encoding") {
 		for coding := range strings.SplitSeq(field, ",") {
-			if coding = strings.Trim(coding, " \t"); coding != "" && !strings.EqualFold(coding, "identity") {
+			if coding = strings.Trim(coding, httpOWS); coding != "" && !strings.EqualFold(coding, "identity") {
 				return false
 			}
 		}
@@ -252,8 +255,9 @@ func (w *wireHTTP) reply(ctx context.Context, path string, limit int64) (*http.R
 	}
 	header := http.Header(raw)
 	te := header.Values("Transfer-Encoding")
+	lengths := header.Values("Content-Length")
 	chunked := len(te) == 1 && strings.EqualFold(te[0], "chunked")
-	badFraming := len(te) != 0 && (!chunked || len(header.Values("Content-Length")) != 0)
+	badFraming := len(te) != 0 && (!chunked || len(lengths) != 0)
 	login := path == "/remote/logincheck"
 	reader := w.reader
 	if badFraming {
@@ -268,9 +272,11 @@ func (w *wireHTTP) reply(ctx context.Context, path string, limit int64) (*http.R
 			return &http.Response{Header: header}, nil, ErrInvalidReply
 		}
 	}
+	// ReadResponse collapses identical lengths but returns no response for conflicting lengths.
 	response, err := http.ReadResponse(reader, nil)
 	if err != nil {
-		if badFraming {
+		if login && (badFraming || len(lengths) > 1) {
+			// These bounded headers are used only to recover a cookie for logout.
 			return &http.Response{Header: header}, nil, ErrInvalidReply
 		}
 		return nil, nil, ErrInvalidReply

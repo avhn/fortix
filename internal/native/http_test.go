@@ -317,6 +317,7 @@ func TestBoundedResponseContentEncoding(t *testing.T) {
 	}{
 		{"absent", "", "", nil},
 		{"all identity", "Content-Encoding: Identity,\tIDENTITY\r\nContent-Encoding: identity\r\n", "", nil},
+		{"non-HTTP whitespace", "Content-Encoding: identity\u00a0\r\n", "", ErrInvalidReply},
 		{"second field", "Content-Encoding: identity\r\nContent-Encoding: gzip\r\n", "", ErrInvalidReply},
 		{"second token", "Content-Encoding: identity, gzip\r\n", "", ErrInvalidReply},
 		{"empty field", "Content-Encoding:\r\n", "", nil},
@@ -481,9 +482,11 @@ func TestCookieParsing(t *testing.T) {
 			t.Fatalf("cookie rejection: %v", err)
 		}
 	}
-	header := http.Header{"Set-Cookie": {"other=irrelevant", "SVPNCOOKIE=abc+/=; Secure"}}
-	if value, _, err := readCookie(&http.Response{Header: header}, "gateway.test"); err != nil || value != "SVPNCOOKIE=abc+/=" {
-		t.Fatal("valid cookie rejected")
+	for _, line := range []string{"SVPNCOOKIE=abc+/=; Secure", " \tSVPNCOOKIE \t= \tabc+/= \t; Secure"} {
+		header := http.Header{"Set-Cookie": {"other=irrelevant", line}}
+		if value, _, err := readCookie(&http.Response{Header: header}, "gateway.test"); err != nil || value != "SVPNCOOKIE=abc+/=" {
+			t.Fatal("valid cookie rejected")
+		}
 	}
 }
 
@@ -915,6 +918,8 @@ func TestCookieExpiry(t *testing.T) {
 		{"invalid year", "; Expires=09-Jun-1600 10:18:14", "", true},
 		{"missing time", "fixture; Expires=09-Jun-2037", "", true},
 		{"malformed max age", "fixture; Max-Age=+1", "", true},
+		{"non-HTTP whitespace in max age", "fixture; Max-Age=1\u00a0", "", true},
+		{"non-HTTP whitespace before date time", "fixture; Expires=\u00a010:18:14 09-Jun-2037", "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res := &http.Response{Header: http.Header{"Set-Cookie": {"SVPNCOOKIE=" + tc.cookie}}}
@@ -937,6 +942,7 @@ func TestRejectedTransferFraming(t *testing.T) {
 		name, framing, attributes, chunks string
 		wantLogouts                       int
 	}{
+		{"unequal content lengths", "Content-Length: 5\r\ncontent-length: 9\r\n", "", "", 1},
 		{"length with chunked", "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n", "", "", 1},
 		{"duplicate fields", "Transfer-Encoding: chunked\r\ntransfer-encoding: chunked\r\n", "", "", 1},
 		{"coding list", "Transfer-Encoding: chunked, chunked\r\n", "", "", 1},
@@ -950,7 +956,11 @@ func TestRejectedTransferFraming(t *testing.T) {
 		{"length with trailer only", "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n", "; Path=/remote/logincheck", "Set-Cookie: " + cookie + "\r\n", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			data := "HTTP/1.1 200 OK\r\nSet-Cookie: " + cookie + tc.attributes + "\r\n" + tc.framing + "\r\n5\r\nret=1\r\n0\r\n" + tc.chunks + "\r\n"
+			body := "ret=1"
+			if strings.Contains(tc.framing, "Transfer-Encoding:") {
+				body = "5\r\nret=1\r\n0\r\n" + tc.chunks + "\r\n"
+			}
+			data := "HTTP/1.1 200 OK\r\nSet-Cookie: " + cookie + tc.attributes + "\r\n" + tc.framing + "\r\n" + body
 			wire := wireHTTP{reader: bufio.NewReader(strings.NewReader(data))}
 			if _, body, err := wire.reply(t.Context(), "/remote/fortisslvpn_xml", MaxConfigBytes); !errors.Is(err, ErrInvalidReply) || body != nil {
 				t.Errorf("bounded page accepted invalid framing: invalid=%t, body length=%d", errors.Is(err, ErrInvalidReply), len(body))
@@ -993,6 +1003,21 @@ func TestRejectedTransferFraming(t *testing.T) {
 	}
 }
 
+// TestEqualContentLengths verifies that repeated identical lengths count as one.
+func TestEqualContentLengths(t *testing.T) {
+	const cookie = "SVPNCOOKIE=fixture"
+	data := "HTTP/1.1 200 OK\r\nSet-Cookie: " + cookie + "\r\nContent-Length: 5\r\ncontent-length: \t5 \r\n\r\nret=1"
+	wire := wireHTTP{reader: bufio.NewReader(strings.NewReader(data))}
+	res, body, err := wire.reply(t.Context(), "/remote/logincheck", maxLoginBody)
+	if err != nil || res.ContentLength != 5 || len(res.Header.Values("Content-Length")) != 1 || string(body) != "ret=1" {
+		t.Fatalf("equal lengths did not yield one complete reply: %v", err)
+	}
+	a := authAttempt{client: &Client{host: "gateway.test"}}
+	if err := a.accept(t.Context(), passwordStage, res, body); err != nil || a.cookie != cookie || a.next != nil {
+		t.Fatalf("equal lengths did not establish a session: %v", err)
+	}
+}
+
 // TestCookieScope checks DNS label boundaries, bare IP matching, and all allowed VPN paths.
 func TestCookieScope(t *testing.T) {
 	for _, tc := range []struct {
@@ -1006,6 +1031,9 @@ func TestCookieScope(t *testing.T) {
 		{"vpn.example.com", "Domain=", false},
 		{"vpn.example.com", "Path=/remote/logincheck", false},
 		{"vpn.example.com", "Path=/remot", false},
+		{"vpn.example.com", "Path=/remote/\u00a0", false},
+		{"vpn.example.com", "Domain=vpn.example.com\u00a0", false},
+		{"vpn.example.com", "\tPath\t= \t/remote/ \t", true},
 		{"vpn.example.com", "Path=/remote; Path=/", false},
 		{"vpn.example.com", "Domain=example.com; Domain=vpn.example.com", false},
 		{"192.0.2.1", "Domain=192.0.2.1", true},

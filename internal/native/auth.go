@@ -328,16 +328,17 @@ func readCookie(res *http.Response, host string) (string, int, error) {
 	for i, headers := range [...]http.Header{res.Header, res.Trailer} {
 		for _, line := range headers.Values("Set-Cookie") {
 			pair, attrs, _ := strings.Cut(line, ";")
-			name, v, ok := strings.Cut(strings.Trim(pair, " \t"), "=")
-			if strings.TrimSpace(name) != "SVPNCOOKIE" {
+			name, v, ok := strings.Cut(pair, "=")
+			if strings.Trim(name, httpOWS) != "SVPNCOOKIE" {
 				continue
 			}
 			occurrences++
 			if i == 1 {
 				invalid = true // A trailer value can be used only for logout.
 			}
+			v = strings.Trim(v, httpOWS)
 			empty := v == "" || v == `""`
-			if !ok || name != "SVPNCOOKIE" || !validCookieValue(v) || !validCookieAttrs(attrs, host, empty, now) {
+			if !ok || !validCookieValue(v) || !validCookieAttrs(attrs, host, empty, now) {
 				invalid = true
 				continue
 			}
@@ -377,15 +378,15 @@ func validCookieValue(value string) bool {
 	return true
 }
 
-// validCookieAttrs accepts only consistent expiry and scope for the configured gateway.
-// An empty cookie is valid only as a clearing directive.
+// validCookieAttrs requires consistent expiry and checks scope for cookies that can be sent.
+// An empty cookie is valid only as a clearing directive and its scope is ignored.
 func validCookieAttrs(attrs, host string, empty bool, now time.Time) bool {
 	var haveAge, haveExpires, haveDomain, havePath bool
 	for attr := range strings.SplitSeq(attrs, ";") {
 		key, v, _ := strings.Cut(attr, "=")
-		v = strings.TrimSpace(v)
+		v = strings.Trim(v, httpOWS)
 		var expired bool
-		switch strings.ToLower(strings.TrimSpace(key)) {
+		switch strings.ToLower(strings.Trim(key, httpOWS)) {
 		case "expires":
 			when, ok := parseCookieDate(v)
 			if haveExpires || !ok {
@@ -402,13 +403,13 @@ func validCookieAttrs(attrs, host string, empty bool, now time.Time) bool {
 			haveAge = true
 			expired = negative || age == 0
 		case "domain":
-			if haveDomain || !cookieDomainMatches(host, v) {
+			if !empty && (haveDomain || !cookieDomainMatches(host, v)) {
 				return false
 			}
 			haveDomain = true
 			continue
 		case "path":
-			if havePath || v != "/" && v != "/remote" && v != "/remote/" {
+			if !empty && (havePath || v != "/" && v != "/remote" && v != "/remote/") {
 				return false
 			}
 			havePath = true
