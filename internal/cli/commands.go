@@ -673,9 +673,9 @@ func terminalState(state string) bool {
 	return state == "connected" || state == "failed" || state == "disconnected"
 }
 
-// queueStopped reports cancellation or the first cleanup failure for a queued start.
+// queueStopped reports queue failures that do not require explicit certificate trust.
 func queueStopped(state, detail string, wanted bool) bool {
-	return terminalState(state) || state == "backoff" || state == "waiting_trust" ||
+	return terminalState(state) || state == "backoff" ||
 		(state == "stopping" && (!wanted || detail == "network cleanup failed"))
 }
 
@@ -711,6 +711,10 @@ func (p *pendingUp) follow(e protocol.Event) (bool, error) {
 		if e.State == "stopping" && e.Wanted {
 			p.sawWantedStop = true
 		}
+		// The same attempt needs explicit trust even if only a snapshot showed it stopping.
+		if e.State == "waiting_trust" {
+			return false, certificateConfirmationRequired(e.Profile)
+		}
 		if (e.Initiated || p.sawWantedStop || e.State == "failed" || e.State == "disconnected") && queueStopped(e.State, e.Detail, e.Wanted) {
 			return false, fmt.Errorf("queued start did not proceed (%s %q)", e.State, e.Detail)
 		}
@@ -731,6 +735,8 @@ func (p *pendingUp) applySnapshot(s statusEntry) error {
 			return fmt.Errorf("queued start did not proceed (%s %q)", s.State, s.Detail)
 		}
 		*p = pendingUp{attempt: s.Attempt, owned: true}
+	case s.Attempt == p.attempt && p.queue != notQueued && s.State == "waiting_trust":
+		return certificateConfirmationRequired(s.Profile)
 	case p.queue == confirmedQueue:
 		if s.Attempt != p.attempt || queueStopped(s.State, s.Detail, s.Wanted) {
 			return fmt.Errorf("queued start did not proceed (%s %q)", s.State, s.Detail)

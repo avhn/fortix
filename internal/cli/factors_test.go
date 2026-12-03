@@ -102,6 +102,9 @@ func TestCLIQueuedUpGenerations(t *testing.T) {
 	failed.Detail = "network cleanup failed"
 	waitingTrust := stopping
 	waitingTrust.State = "waiting_trust"
+	backoff := stopping
+	backoff.State = "backoff"
+	backoff.Detail = "connection lost"
 	oldStart := started
 	oldStart.Attempt = 4
 	oldConnected := protocol.Event{Type: "state", Profile: "work", Attempt: 4, State: "connected"}
@@ -123,8 +126,12 @@ func TestCLIQueuedUpGenerations(t *testing.T) {
 		{name: "foreign snapshot", after: statusEntry{Attempt: 5, State: "waiting_code", Wanted: true}, events: []protocol.Event{next}, wantDiagnostic: "queued start did not proceed"},
 		{name: "cancelled", events: []protocol.Event{stopping, old, cancelled, started, next}, wantDiagnostic: "queued start did not proceed"},
 		{name: "cleanup failure", events: []protocol.Event{stopping, failed}, wantDiagnostic: "network cleanup failed"},
-		{name: "certificate stops queue by event", events: []protocol.Event{stopping, waitingTrust}, wantDiagnostic: `queued start did not proceed (waiting_trust "")`},
-		{name: "certificate stops queue by snapshot", after: statusEntry{Attempt: 4, State: "waiting_trust", Wanted: true}, wantDiagnostic: `queued start did not proceed (waiting_trust "")`},
+		{name: "certificate after joining a wanted stop", before: statusEntry{Attempt: 4, State: "starting", Wanted: true}, events: []protocol.Event{waitingTrust}, wantDiagnostic: "certificate requires confirmation; run fortix trust work"},
+		{name: "certificate stops queue by event", events: []protocol.Event{stopping, waitingTrust}, wantDiagnostic: "certificate requires confirmation; run fortix trust work"},
+		{name: "certificate stops queue by snapshot", after: statusEntry{Attempt: 4, State: "waiting_trust", Wanted: true}, wantDiagnostic: "certificate requires confirmation; run fortix trust work"},
+		{name: "foreign certificate snapshot", after: statusEntry{Attempt: 5, State: "waiting_trust", Wanted: true}, wantDiagnostic: `queued start did not proceed (waiting_trust "")`},
+		{name: "failure stops queue by snapshot", after: statusEntry{Attempt: 4, State: "failed", Detail: "network cleanup failed"}, wantDiagnostic: `queued start did not proceed (failed "network cleanup failed")`},
+		{name: "backoff stops queue by event", events: []protocol.Event{stopping, backoff}, wantDiagnostic: `queued start did not proceed (backoff "connection lost")`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			up := false
@@ -158,8 +165,8 @@ func TestCLIQueuedUpGenerations(t *testing.T) {
 				if code != 0 || diag != "" || !strings.Contains(out, "connected") || len(p.labels) != 1 {
 					t.Fatalf("code %d, output %q, diagnostics %q, prompt count %d", code, out, diag, len(p.labels))
 				}
-			} else if code != 1 || !strings.Contains(diag, tc.wantDiagnostic) || len(p.labels) != 0 {
-				t.Fatalf("code %d, diagnostics %q, prompt count %d", code, diag, len(p.labels))
+			} else if code != 1 || !strings.Contains(diag, tc.wantDiagnostic) || len(p.labels) != 0 || p.confirms != 0 {
+				t.Fatalf("code %d, diagnostics %q, prompt count %d, confirmations %d", code, diag, len(p.labels), p.confirms)
 			}
 		})
 	}
