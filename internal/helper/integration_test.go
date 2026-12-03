@@ -158,8 +158,11 @@ func startHarness(t *testing.T, authorize Authorizer, configure ...func(*Options
 	defer deadline.Stop()
 	tick := time.NewTicker(5 * time.Millisecond)
 	defer tick.Stop()
+	// The socket file exists once bound, slightly before Listen; only a successful dial proves
+	// the helper accepts connections.
 	for {
-		if _, err := os.Stat(p.ControlSocket); err == nil {
+		if probe, err := net.Dial("unix", p.ControlSocket); err == nil {
+			_ = probe.Close()
 			return h
 		}
 		select {
