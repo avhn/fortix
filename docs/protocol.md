@@ -120,10 +120,11 @@ Bounded HTTP responses accept only `identity` content coding. Every
 `Content-Encoding` field is checked case-insensitively, ignoring HTTP whitespace
 around each comma-separated token and skipping empty elements. If present,
 `Transfer-Encoding` must be one `chunked` value with no `Content-Length` field.
-Identical repeated `Content-Length` fields count as one; conflicting lengths
-reject the reply before classification, but parsed login headers can still
-supply a cookie for logout. Unsupported codings and other invalid transfer
-framing are also rejected before classification.
+Identical repeated `Content-Length` fields count as one. Invalid lengths,
+including comma-separated values in a single field, are rejected before
+classification, as are unsupported codings and other invalid transfer framing.
+If all login header fields were parsed, they can still supply a cookie for
+logout even when HTTP response parsing fails.
 
 Success requires HTTP 200 and one usable `SVPNCOOKIE` in the response headers,
 without duplicates. The cookie must contain nonempty cookie-octets, optionally

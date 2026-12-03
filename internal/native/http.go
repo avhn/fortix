@@ -242,6 +242,7 @@ func (w *wireHTTP) peekHead() ([]byte, error) {
 }
 
 // reply reads one bounded HTTP response without discarding prefetched tunnel bytes.
+// On a rejected login, parsed headers may be returned only for cookie cleanup.
 func (w *wireHTTP) reply(ctx context.Context, path string, limit int64) (*http.Response, []byte, error) {
 	head, err := w.peekHead()
 	if err != nil {
@@ -272,11 +273,10 @@ func (w *wireHTTP) reply(ctx context.Context, path string, limit int64) (*http.R
 			return &http.Response{Header: header}, nil, ErrInvalidReply
 		}
 	}
-	// ReadResponse collapses identical lengths but returns no response for conflicting lengths.
 	response, err := http.ReadResponse(reader, nil)
 	if err != nil {
-		if login && (badFraming || len(lengths) > 1) {
-			// These bounded headers are used only to recover a cookie for logout.
+		if login {
+			// The complete raw fields were parsed even though ReadResponse failed.
 			return &http.Response{Header: header}, nil, ErrInvalidReply
 		}
 		return nil, nil, ErrInvalidReply

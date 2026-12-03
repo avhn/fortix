@@ -935,7 +935,7 @@ func TestCookieExpiry(t *testing.T) {
 	}
 }
 
-// TestRejectedTransferFraming checks rejection before login and bounded page classification.
+// TestRejectedTransferFraming checks rejection without allocation and cleanup only for usable cookies.
 func TestRejectedTransferFraming(t *testing.T) {
 	const cookie = `SVPNCOOKIE="fixture"`
 	for _, tc := range []struct {
@@ -943,6 +943,15 @@ func TestRejectedTransferFraming(t *testing.T) {
 		wantLogouts                       int
 	}{
 		{"unequal content lengths", "Content-Length: 5\r\ncontent-length: 9\r\n", "", "", 1},
+		{"unequal length list", "Content-Length: 5, 9\r\n", "", "", 1},
+		{"unequal length list with out-of-scope cookie", "Content-Length: 5, 9\r\n", "; Path=/remote/logincheck", "", 0},
+		{"unequal length list with expired cookie", "Content-Length: 5, 9\r\n", "; Max-Age=0", "", 0},
+		{"equal length list", "Content-Length: 5, 5\r\n", "", "", 1},
+		{"equal length list with out-of-scope cookie", "Content-Length: 5, 5\r\n", "; Path=/remote/logincheck", "", 0},
+		{"equal length list with expired cookie", "Content-Length: 5, 5\r\n", "; Max-Age=0", "", 0},
+		{"non-numeric length", "Content-Length: abc\r\n", "", "", 1},
+		{"non-numeric length with out-of-scope cookie", "Content-Length: abc\r\n", "; Path=/remote/logincheck", "", 0},
+		{"non-numeric length with expired cookie", "Content-Length: abc\r\n", "; Max-Age=0", "", 0},
 		{"length with chunked", "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n", "", "", 1},
 		{"duplicate fields", "Transfer-Encoding: chunked\r\ntransfer-encoding: chunked\r\n", "", "", 1},
 		{"coding list", "Transfer-Encoding: chunked, chunked\r\n", "", "", 1},
@@ -962,8 +971,8 @@ func TestRejectedTransferFraming(t *testing.T) {
 			}
 			data := "HTTP/1.1 200 OK\r\nSet-Cookie: " + cookie + tc.attributes + "\r\n" + tc.framing + "\r\n" + body
 			wire := wireHTTP{reader: bufio.NewReader(strings.NewReader(data))}
-			if _, body, err := wire.reply(t.Context(), "/remote/fortisslvpn_xml", MaxConfigBytes); !errors.Is(err, ErrInvalidReply) || body != nil {
-				t.Errorf("bounded page accepted invalid framing: invalid=%t, body length=%d", errors.Is(err, ErrInvalidReply), len(body))
+			if res, body, err := wire.reply(t.Context(), "/remote/fortisslvpn_xml", MaxConfigBytes); !errors.Is(err, ErrInvalidReply) || res != nil || body != nil {
+				t.Errorf("bounded page accepted invalid framing: invalid=%t, headers available=%t, body length=%d", errors.Is(err, ErrInvalidReply), res != nil, len(body))
 			}
 			var logouts atomic.Int32
 			_, opts := fakeGateway(t, func(w http.ResponseWriter, r *http.Request) {
