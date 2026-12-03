@@ -28,8 +28,9 @@ func parseGatewayDate(value string) time.Time {
 		return time.Time{}
 	}
 	date = date.UTC()
-	// ParseTime also accepts non-HTTP spellings such as fractional seconds and non-GMT zones.
-	if value == date.Format(http.TimeFormat) || value == date.Format("Monday, 02-Jan-06 15:04:05 GMT") || value == date.Format(time.ANSIC) {
+	// Round-trip to reject non-HTTP spellings and wrong weekdays. Asctime permits either day padding.
+	if value == date.Format(http.TimeFormat) || value == date.Format("Monday, 02-Jan-06 15:04:05 GMT") ||
+		value == date.Format(time.ANSIC) || value == date.Format("Mon Jan 02 15:04:05 2006") {
 		return date
 	}
 	return time.Time{}

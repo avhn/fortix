@@ -910,7 +910,8 @@ func TestCookieExpiry(t *testing.T) {
 		{"dash expires in future", cookieGatewayDate, "fixture; Expires=Fri, 09-Jun-1995 12:01:00 GMT", "fixture", false},
 		{"rfc1123 past", cookieGatewayDate, "; Expires=Fri, 09 Jun 1995 11:59:00 GMT", "", false},
 		{"rfc850 past", "Friday, 09-Jun-95 12:00:00 GMT", "fixture; Expires=Friday, 09-Jun-95 11:59:00 GMT", "", true},
-		{"asctime past", "Fri Jun  9 12:00:00 1995", "fixture; Expires=Fri Jun  9 11:59:00 1995", "", true},
+		{"space-padded asctime past", "Fri Jun  9 12:00:00 1995", "fixture; Expires=Fri Jun  9 11:59:00 1995", "", true},
+		{"zero-padded asctime past", "Fri Jun 09 12:00:00 1995", "fixture; Expires=Fri Jun  9 11:59:00 1995", "", true},
 		{"dash expires in past", cookieGatewayDate, "fixture; Expires=Fri, 09-Jun-1995 11:59:00 GMT", "", true},
 		{"gateway date far ahead", "Fri, 01 Jan 2100 12:00:00 GMT", "fixture; Expires=Fri, 01 Jan 2100 11:59:00 GMT", "", true},
 		{"equals date", cookieGatewayDate, "fixture; Expires=Fri, 09 Jun 1995 12:00:00 GMT", "", true},
@@ -967,6 +968,8 @@ func TestCookieGatewayDate(t *testing.T) {
 		{"cookie date only", []string{"Fri, 09-Jun-1995 12:00:00 GMT"}},
 		{"non-GMT RFC 850", []string{"Friday, 09-Jun-95 12:00:00 UTC"}},
 		{"fractional seconds", []string{"Fri, 09 Jun 1995 12:00:00.5 GMT"}},
+		{"wrong asctime weekday", []string{"Thu Jun  9 12:00:00 1995"}},
+		{"wrong zero-padded asctime weekday", []string{"Thu Jun 09 12:00:00 1995"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res := &http.Response{Header: http.Header{
