@@ -100,6 +100,8 @@ func TestCLIQueuedUpGenerations(t *testing.T) {
 	cancelled.Wanted = false
 	failed := stopping
 	failed.Detail = "network cleanup failed"
+	waitingTrust := stopping
+	waitingTrust.State = "waiting_trust"
 	oldStart := started
 	oldStart.Attempt = 4
 	oldConnected := protocol.Event{Type: "state", Profile: "work", Attempt: 4, State: "connected"}
@@ -121,6 +123,8 @@ func TestCLIQueuedUpGenerations(t *testing.T) {
 		{name: "foreign snapshot", after: statusEntry{Attempt: 5, State: "waiting_code", Wanted: true}, events: []protocol.Event{next}, wantDiagnostic: "queued start did not proceed"},
 		{name: "cancelled", events: []protocol.Event{stopping, old, cancelled, started, next}, wantDiagnostic: "queued start did not proceed"},
 		{name: "cleanup failure", events: []protocol.Event{stopping, failed}, wantDiagnostic: "network cleanup failed"},
+		{name: "certificate stops queue by event", events: []protocol.Event{stopping, waitingTrust}, wantDiagnostic: `queued start did not proceed (waiting_trust "")`},
+		{name: "certificate stops queue by snapshot", after: statusEntry{Attempt: 4, State: "waiting_trust", Wanted: true}, wantDiagnostic: `queued start did not proceed (waiting_trust "")`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			up := false

@@ -609,6 +609,43 @@ func TestAlreadyConnectedAndRejected(t *testing.T) {
 	}
 }
 
+// TestUpObservedTrust verifies that joining a foreign attempt never waits for or answers its certificate.
+func TestUpObservedTrust(t *testing.T) {
+	for _, source := range []string{"event", "snapshot"} {
+		t.Run(source, func(t *testing.T) {
+			up := false
+			socket := fakeSocket(t, func(req protocol.Request) (any, []protocol.Event, *protocol.Error) {
+				switch req.Op {
+				case "subscribe":
+					return nil, nil, nil
+				case "status":
+					state := "starting"
+					if up && source == "snapshot" {
+						state = "waiting_trust"
+					}
+					return []statusEntry{{Profile: "work", Attempt: 4, State: state, Wanted: true}}, nil, nil
+				case "up":
+					up = true
+					var events []protocol.Event
+					if source == "event" {
+						events = []protocol.Event{{Type: "state", Profile: "work", Attempt: 4, State: "waiting_trust", Wanted: true}}
+					}
+					return map[string]any{"attempt": 4}, events, nil
+				default:
+					t.Errorf("unexpected %s operation", req.Op)
+					return nil, nil, &protocol.Error{Code: protocol.Invalid, Message: "unexpected operation"}
+				}
+			})
+			p := &fakePrompt{yes: true}
+			code, _, diag := runCommand(t, []string{"up", "work"}, testOptions(socket, &secrets.Memory{}, p, false))
+			const want = "work: certificate requires confirmation; run fortix trust work"
+			if code != 1 || strings.TrimSpace(diag) != want || p.confirms != 0 {
+				t.Fatalf("code %d, diagnostics %q, confirmations %d", code, diag, p.confirms)
+			}
+		})
+	}
+}
+
 // TestTrustRecapture checks that only a certificate-rejected attempt is restarted before fresh confirmation.
 func TestTrustRecapture(t *testing.T) {
 	for _, initial := range []string{"waiting_trust", "connected"} {

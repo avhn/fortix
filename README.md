@@ -411,8 +411,11 @@ never saved; use `fortix trust <id>` after confirming the fingerprint with your
 administrator.
 
 Use `--help` for command-specific flags. `--yes` skips the confirmation prompt;
-it does not bypass the helper's captured-digest check. Passwords are saved only
-after successful connection when `--save` or `remember_passwords` is enabled.
+it does not bypass the helper's captured-digest check. If `fortix up` joins
+another client's attempt and it needs certificate confirmation, the command
+reports `fortix trust <id>` instead of waiting for that client's decision.
+Passwords are saved only after successful connection when `--save` or
+`remember_passwords` is enabled.
 To retry an incorrect cached password in the CLI, first run
 `fortix password clear <id>`. After a failed attempt using a saved password,
 the tray bypasses that password and prompts on the next attempt. A successful

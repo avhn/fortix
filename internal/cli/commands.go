@@ -608,6 +608,11 @@ func (r *runner) finishCredential(event protocol.Event) error {
 	return nil
 }
 
+// certificateConfirmationRequired points callers to the explicit trust command.
+func certificateConfirmationRequired(profile string) error {
+	return fmt.Errorf("certificate requires confirmation; run fortix trust %s", profile)
+}
+
 // certificate prints the rejected certificate and sends only explicitly confirmed trust.
 // Declining returns a failure and leaves the stored pin unchanged.
 func (r *runner) certificate(event protocol.Event, trust, yes bool) error {
@@ -615,7 +620,7 @@ func (r *runner) certificate(event protocol.Event, trust, yes bool) error {
 		return err
 	}
 	if !trust {
-		return fmt.Errorf("%s: certificate requires confirmation; run fortix trust %s", event.Profile, event.Profile)
+		return fmt.Errorf("%s: %w", event.Profile, certificateConfirmationRequired(event.Profile))
 	}
 	if !yes {
 		confirmed, err := r.options.Prompt.Confirm(r.ctx, "Trust this certificate for "+event.Profile+"?")
@@ -711,6 +716,9 @@ func (p *pendingUp) follow(e protocol.Event) (bool, error) {
 		}
 		return e.Initiated, nil
 	}
+	if !p.owned && !e.Initiated && e.State == "waiting_trust" {
+		return false, certificateConfirmationRequired(e.Profile)
+	}
 	return true, nil
 }
 
@@ -739,6 +747,9 @@ func (p *pendingUp) applySnapshot(s statusEntry) error {
 				p.queue = possiblyQueued
 			}
 		case "waiting_trust":
+			if !p.owned && p.queue == notQueued && !s.Initiated {
+				return certificateConfirmationRequired(s.Profile)
+			}
 			// Wait for the ordered starting event before accepting the certificate.
 		default:
 			p.owned = s.Initiated
@@ -798,7 +809,7 @@ func (r *runner) up(c command) error {
 	for _, id := range ids {
 		entry := before[id]
 		if c.name == "up" && entry.State == "waiting_trust" {
-			failures = append(failures, fmt.Errorf("%s: certificate requires confirmation; run fortix trust %s", id, id))
+			failures = append(failures, fmt.Errorf("%s: %w", id, certificateConfirmationRequired(id)))
 			continue
 		}
 		var result struct {

@@ -251,6 +251,8 @@ to the helper. Only the initiating UID or root may confirm it. The helper accept
 only its last rejected digest for that profile, stores `trusted_cert`, and starts
 a new attempt. A changed certificate that still fails PKI requires confirmation
 of its new digest; an otherwise valid certificate needs no pin confirmation.
+`fortix up` does not confirm certificates for another client's attempt and
+reports when explicit trust is needed.
 
 `profile add` preserves the helper-owned pin only when the gateway host and port
 are unchanged and ignores submitted `trusted_cert`; it cannot set or replace
