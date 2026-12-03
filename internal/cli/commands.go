@@ -679,9 +679,9 @@ func queueStopped(state, detail string, wanted bool) bool {
 		(state == "stopping" && (!wanted || detail == "network cleanup failed"))
 }
 
-// follow filters events by generation and requires ownership before acting on prompts.
+// follow filters events by generation and verifies ambiguous queue cancellations.
 // Initiated stopping events can confirm a reservation, but never own the old challenge.
-func (p *pendingUp) follow(e protocol.Event) (bool, error) {
+func (r *runner) follow(p *pendingUp, e protocol.Event) (bool, error) {
 	if e.Attempt != p.attempt {
 		if p.queue == notQueued || e.Attempt < p.attempt || e.Type != "state" {
 			return false, nil
@@ -706,10 +706,12 @@ func (p *pendingUp) follow(e protocol.Event) (bool, error) {
 		}
 	}
 	if p.queue != notQueued {
-		// The subscription can still contain the predecessor's original Down event.
-		// On this stream, only a wanted stop followed by an unwanted stop cancels a queue.
-		if e.State == "stopping" && e.Wanted {
-			p.sawWantedStop = true
+		if e.State == "stopping" {
+			if e.Wanted {
+				p.sawWantedStop = true
+			} else if !e.Initiated {
+				return false, r.recheckQueuedStop(e)
+			}
 		}
 		// The same attempt needs explicit trust even if only a snapshot showed it stopping.
 		if e.State == "waiting_trust" {
@@ -724,6 +726,33 @@ func (p *pendingUp) follow(e protocol.Event) (bool, error) {
 		return false, certificateConfirmationRequired(e.Profile)
 	}
 	return true, nil
+}
+
+// recheckQueuedStop distinguishes a buffered Down from a lost queue using fresh status.
+// The helper uses the predecessor's initiator, which need not be the reserving connection.
+// A live queue or initiated successor leaves ownership to the ordered event stream.
+func (r *runner) recheckQueuedStop(e protocol.Event) error {
+	var entries []statusEntry
+	if err := r.call(protocol.Request{Op: "status"}, &entries); err != nil {
+		return err
+	}
+	state, detail := e.State, e.Detail
+	for _, s := range entries {
+		if s.Profile != e.Profile {
+			continue
+		}
+		switch {
+		case s.Attempt == e.Attempt+1 && s.Initiated:
+			return nil
+		case s.Attempt == e.Attempt && s.State == "stopping" && !queueStopped(s.State, s.Detail, s.Wanted):
+			return nil
+		case s.Attempt == e.Attempt && s.State == "waiting_trust":
+			return certificateConfirmationRequired(s.Profile)
+		}
+		state, detail = s.State, s.Detail
+		break
+	}
+	return fmt.Errorf("queued start did not proceed (%s %q)", state, detail)
 }
 
 // applySnapshot resolves ownership or a lost queue from the status after up.
@@ -873,7 +902,7 @@ func (r *runner) up(c command) error {
 			if p == nil || r.ctx.Err() != nil {
 				continue
 			}
-			accepted, err := p.follow(event)
+			accepted, err := r.follow(p, event)
 			if err != nil {
 				failures = append(failures, fmt.Errorf("%s: %w", event.Profile, err))
 				delete(pending, event.Profile)

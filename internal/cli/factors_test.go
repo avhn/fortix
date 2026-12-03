@@ -113,7 +113,9 @@ func TestCLIQueuedUpGenerations(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		before, after  statusEntry
+		recheck        statusEntry
 		events         []protocol.Event
+		recheckEvents  []protocol.Event
 		wantSuccess    bool
 		wantDiagnostic string
 	}{
@@ -124,35 +126,46 @@ func TestCLIQueuedUpGenerations(t *testing.T) {
 		{name: "both snapshots miss a foreign stop", before: statusEntry{Attempt: 4, State: "connected"}, after: statusEntry{Attempt: 5, State: "waiting_password", Wanted: true}, events: []protocol.Event{old, nextPassword, oldConnected}, wantDiagnostic: "queued start did not proceed"},
 		{name: "foreign successor", events: []protocol.Event{stopping, foreign, next}, wantDiagnostic: "queued start was superseded"},
 		{name: "foreign snapshot", after: statusEntry{Attempt: 5, State: "waiting_code", Wanted: true}, events: []protocol.Event{next}, wantDiagnostic: "queued start did not proceed"},
-		{name: "cancelled", events: []protocol.Event{stopping, old, cancelled, started, next}, wantDiagnostic: "queued start did not proceed"},
+		// Both reservations emit the same uninitiated wanted stop; the recheck distinguishes them.
+		{name: "stale cancellation before our reservation", events: []protocol.Event{stopping, cancelled, stopping}, recheck: statusEntry{Attempt: 4, State: "stopping", Wanted: true}, recheckEvents: []protocol.Event{started, next}, wantSuccess: true},
+		{name: "stale cancellation before our successor", events: []protocol.Event{stopping, cancelled, stopping}, recheck: statusEntry{Attempt: 5, State: "waiting_code", Wanted: true, Initiated: true}, recheckEvents: []protocol.Event{started, next}, wantSuccess: true},
+		{name: "cancelled", events: []protocol.Event{stopping, old, cancelled, started, next}, recheck: statusEntry{Attempt: 4, State: "stopping"}, wantDiagnostic: "queued start did not proceed"},
+		{name: "cancelled after joining", before: statusEntry{Attempt: 4, State: "stopping", Wanted: true}, events: []protocol.Event{cancelled}, recheck: statusEntry{Attempt: 4, State: "stopping"}, wantDiagnostic: "queued start did not proceed"},
 		{name: "cleanup failure", events: []protocol.Event{stopping, failed}, wantDiagnostic: "network cleanup failed"},
 		{name: "certificate after joining a wanted stop", before: statusEntry{Attempt: 4, State: "starting", Wanted: true}, events: []protocol.Event{waitingTrust}, wantDiagnostic: "certificate requires confirmation; run fortix trust work"},
 		{name: "certificate stops queue by event", events: []protocol.Event{stopping, waitingTrust}, wantDiagnostic: "certificate requires confirmation; run fortix trust work"},
+		{name: "certificate stops queue by recheck", events: []protocol.Event{cancelled}, recheck: statusEntry{Attempt: 4, State: "waiting_trust", Wanted: true}, wantDiagnostic: "certificate requires confirmation; run fortix trust work"},
 		{name: "certificate stops queue by snapshot", after: statusEntry{Attempt: 4, State: "waiting_trust", Wanted: true}, wantDiagnostic: "certificate requires confirmation; run fortix trust work"},
 		{name: "foreign certificate snapshot", after: statusEntry{Attempt: 5, State: "waiting_trust", Wanted: true}, wantDiagnostic: `queued start did not proceed (waiting_trust "")`},
 		{name: "failure stops queue by snapshot", after: statusEntry{Attempt: 4, State: "failed", Detail: "network cleanup failed"}, wantDiagnostic: `queued start did not proceed (failed "network cleanup failed")`},
 		{name: "backoff stops queue by event", events: []protocol.Event{stopping, backoff}, wantDiagnostic: `queued start did not proceed (backoff "connection lost")`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			up := false
+			statusCalls := 0
 			socket := fakeSocket(t, func(req protocol.Request) (any, []protocol.Event, *protocol.Error) {
 				switch req.Op {
 				case "subscribe":
 					return nil, nil, nil
 				case "status":
-					s := statusEntry{Attempt: 4, State: "stopping", Wanted: up}
-					if !up && tc.before.State != "" {
+					statusCalls++
+					s := statusEntry{Attempt: 4, State: "stopping", Wanted: statusCalls > 1}
+					switch {
+					case statusCalls == 1 && tc.before.State != "":
 						s = tc.before
-					} else if up && tc.after.State != "" {
+					case statusCalls == 2 && tc.after.State != "":
 						s = tc.after
+					case statusCalls > 2 && tc.recheck.State != "":
+						s = tc.recheck
 					}
 					s.Profile = "work"
+					if statusCalls == 3 {
+						return []statusEntry{s}, tc.recheckEvents, nil
+					}
 					return []statusEntry{s}, nil, nil
 				case "up":
-					up = true
 					return map[string]any{"attempt": 4}, tc.events, nil
 				case "answer":
-					if tc.wantSuccess && req.ChallengeID == "next" {
+					if tc.wantSuccess && req.ChallengeID == "next" && req.Secret == "fixture-code" {
 						return nil, []protocol.Event{{Type: "state", Profile: "work", Attempt: 5, State: "connected", Initiated: true}}, nil
 					}
 				}
