@@ -907,13 +907,14 @@ func TestCookieExpiry(t *testing.T) {
 		{"rfc1123 future", cookieGatewayDate, "fixture; Expires=Fri, 09 Jun 1995 12:01:00 GMT", "fixture", false},
 		{"rfc850 future", "Friday, 09-Jun-95 12:00:00 GMT", "fixture; Expires=Friday, 09-Jun-95 12:01:00 GMT", "fixture", false},
 		{"asctime future", "Fri Jun  9 12:00:00 1995", "fixture; Expires=Fri Jun  9 12:01:00 1995", "fixture", false},
-		{"dash future", "Fri, 09-Jun-1995 12:00:00 GMT", "fixture; Expires=Fri, 09-Jun-1995 12:01:00 GMT", "fixture", false},
+		{"dash expires in future", cookieGatewayDate, "fixture; Expires=Fri, 09-Jun-1995 12:01:00 GMT", "fixture", false},
 		{"rfc1123 past", cookieGatewayDate, "; Expires=Fri, 09 Jun 1995 11:59:00 GMT", "", false},
 		{"rfc850 past", "Friday, 09-Jun-95 12:00:00 GMT", "fixture; Expires=Friday, 09-Jun-95 11:59:00 GMT", "", true},
 		{"asctime past", "Fri Jun  9 12:00:00 1995", "fixture; Expires=Fri Jun  9 11:59:00 1995", "", true},
-		{"dash past", "Fri, 09-Jun-1995 12:00:00 GMT", "fixture; Expires=Fri, 09-Jun-1995 11:59:00 GMT", "", true},
+		{"dash expires in past", cookieGatewayDate, "fixture; Expires=Fri, 09-Jun-1995 11:59:00 GMT", "", true},
 		{"gateway date far ahead", "Fri, 01 Jan 2100 12:00:00 GMT", "fixture; Expires=Fri, 01 Jan 2100 11:59:00 GMT", "", true},
 		{"equals date", cookieGatewayDate, "fixture; Expires=Fri, 09 Jun 1995 12:00:00 GMT", "", true},
+		{"padded date", " \t" + cookieGatewayDate + "\t ", "fixture; Expires=Fri, 09 Jun 1995 11:59:00 GMT", "", true},
 		{"without date", "", "fixture; Expires=Fri, 09 Jun 1995 11:59:00 GMT", "fixture", false},
 		{"invalid date", "Fri, 31 Feb 1995 12:00:00 GMT", "fixture; Expires=Thu, 01 Jan 1970 00:00:00 GMT", "fixture", false},
 		{"zero max age", "", "fixture; Max-Age=0", "", true},
@@ -948,6 +949,32 @@ func TestCookieExpiry(t *testing.T) {
 			}
 			if got != want || count != wantCount || (err != nil) != tc.invalid {
 				t.Fatalf("unexpected cookie ownership: usable=%d, invalid=%t", count, err != nil)
+			}
+		})
+	}
+}
+
+// TestCookieGatewayDate rejects unavailable or ambiguous gateway timestamps for expiry comparisons.
+func TestCookieGatewayDate(t *testing.T) {
+	const olderDate = "Fri, 09 Jun 1995 11:58:00 GMT"
+	for _, tc := range []struct {
+		name  string
+		dates []string
+	}{
+		{"two field lines", []string{cookieGatewayDate, olderDate}},
+		{"combined field line", []string{cookieGatewayDate + ", " + olderDate}},
+		{"trailing garbage", []string{cookieGatewayDate + " extra"}},
+		{"cookie date only", []string{"Fri, 09-Jun-1995 12:00:00 GMT"}},
+		{"non-GMT RFC 850", []string{"Friday, 09-Jun-95 12:00:00 UTC"}},
+		{"fractional seconds", []string{"Fri, 09 Jun 1995 12:00:00.5 GMT"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := &http.Response{Header: http.Header{
+				"Date":       tc.dates,
+				"Set-Cookie": {"SVPNCOOKIE=fixture; Expires=Fri, 09 Jun 1995 11:59:00 GMT"},
+			}}
+			if value, count, err := readCookie(res, "gateway.test"); value != "SVPNCOOKIE=fixture" || count != 1 || err != nil {
+				t.Fatalf("unavailable Date affected cookie ownership: usable=%d, invalid=%t", count, err != nil)
 			}
 		})
 	}

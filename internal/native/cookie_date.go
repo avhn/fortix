@@ -1,6 +1,7 @@
 package native
 
 import (
+	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
@@ -17,6 +18,21 @@ var (
 func cookieDateDelimiter(c rune) bool {
 	return c == '\t' || c >= 0x20 && c <= 0x2f || c >= 0x3b && c <= 0x40 ||
 		c >= 0x5b && c <= 0x60 || c >= 0x7b && c <= 0x7e
+}
+
+// parseGatewayDate returns a strict HTTP-date in UTC, or zero if the field is invalid.
+func parseGatewayDate(value string) time.Time {
+	value = strings.Trim(value, httpOWS)
+	date, err := http.ParseTime(value)
+	if err != nil {
+		return time.Time{}
+	}
+	date = date.UTC()
+	// ParseTime also accepts non-HTTP spellings such as fractional seconds and non-GMT zones.
+	if value == date.Format(http.TimeFormat) || value == date.Format("Monday, 02-Jan-06 15:04:05 GMT") || value == date.Format(time.ANSIC) {
+		return date
+	}
+	return time.Time{}
 }
 
 // parseCookieDate finds the first time, day, month, and year tokens in RFC 6265 order.

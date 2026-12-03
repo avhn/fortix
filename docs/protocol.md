@@ -130,11 +130,12 @@ Success requires HTTP 200 and one usable `SVPNCOOKIE` in the response headers,
 without duplicates. The cookie must contain nonempty cookie-octets, optionally
 wrapped in one matched quote pair, and preserves that quoting when sent back.
 Only SP and HTAB are trimmed around cookie and attribute names and values.
-`Expires` and the gateway's `Date` header use the RFC 6265 cookie-date parser,
-including common legacy date spellings. A nonempty cookie is expired and never
-sent if `Max-Age` is nonpositive or `Expires` is at or before a valid `Date`
-header. With no valid `Date` header, `Expires` is checked for syntax only. The
-client clock is never used to classify expiry or recheck it before sending.
+`Expires` uses the tolerant RFC 6265 cookie-date parser. A valid gateway `Date`
+is exactly one field whose entire value, after trimming SP and HTAB, is one
+strict HTTP-date (IMF-fixdate, RFC 850, or asctime). A nonempty cookie is expired
+and never sent if `Max-Age` is nonpositive or `Expires` is at or before that
+`Date`. Without a valid `Date`, `Expires` is checked for syntax only. The client
+clock is never used to classify expiry or recheck it before sending.
 An empty value (quoted or unquoted) is a clearing directive regardless of expiry,
 `Domain`, or `Path`. Malformed or duplicate expiry attributes still reject the
 reply, as do `Max-Age` and `Expires` that give conflicting expiry decisions when

@@ -326,9 +326,7 @@ func readCookie(res *http.Response, host string) (string, int, error) {
 	invalid := false
 	var gatewayDate time.Time
 	if dates := res.Header.Values("Date"); len(dates) == 1 {
-		if date, ok := parseCookieDate(dates[0]); ok {
-			gatewayDate = date
-		}
+		gatewayDate = parseGatewayDate(dates[0])
 	}
 	for i, headers := range [...]http.Header{res.Header, res.Trailer} {
 		for _, line := range headers.Values("Set-Cookie") {
