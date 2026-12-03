@@ -63,11 +63,16 @@ unless it is a single `chunked` value and `Content-Length` is absent. Identical
 repeated `Content-Length` fields count as one. Conflicting lengths reject the
 response; any cookie recovered from the login headers is for logout only.
 Login success requires HTTP 200 and exactly one usable `SVPNCOOKIE` in the
-headers, with no duplicates or `SVPNCOOKIE` trailers. Expired, malformed, or
-out-of-scope cookies are never sent back, even for logout. An empty, consistently
-expired cookie is a clearing directive regardless of scope and does not block
-an otherwise valid challenge. For nonempty cookies, `Domain` must match the
-configured gateway host and `Path` must cover `/remote/` when present.
+headers, with no duplicates or `SVPNCOOKIE` trailers. A nonempty cookie is expired
+if `Max-Age` is nonpositive or `Expires` is at or before the gateway's valid
+`Date` header. Without a valid `Date` header, `Expires` is checked only for
+syntax; the client clock is not used for cookie expiry. Cookies classified as
+expired, malformed, or out of scope are never sent back, even for logout. An
+empty value, quoted or unquoted, is a clearing directive regardless of expiry
+or scope and does not block an otherwise valid challenge. Malformed, duplicate,
+or contradictory expiry attributes still reject the reply. For nonempty
+cookies, `Domain` must match the configured gateway host and `Path` must cover
+`/remote/` when present.
 Only SP and HTAB are trimmed around cookie and attribute names and values. A
 usable cookie preserves its quoted or unquoted representation.
 For cookie-bearing replies, Native scans the whole bounded body at commas,

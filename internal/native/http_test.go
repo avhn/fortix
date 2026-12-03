@@ -723,7 +723,8 @@ func TestRejectedLoginLogsOut(t *testing.T) {
 		{"distinct usable cookies", "", 200, ErrInvalidReply, []string{"SVPNCOOKIE=fixture", "SVPNCOOKIE=other", "SVPNCOOKIE=fixture"}, 0},
 		{"login-only path", "", 200, ErrInvalidReply, []string{"SVPNCOOKIE=fixture; Path=/remote/logincheck"}, 0},
 		{"unrelated domain", "", 200, ErrInvalidReply, []string{"SVPNCOOKIE=fixture; Domain=other.example"}, 0},
-		{"expired cookie", "", 200, ErrInvalidReply, []string{"SVPNCOOKIE=fixture; Max-Age = 0"}, 0},
+		{"expired max age", "", 200, ErrInvalidReply, []string{"SVPNCOOKIE=fixture; Max-Age = 0"}, 0},
+		{"expired relative to gateway date", "ret=1", 200, ErrInvalidReply, []string{"SVPNCOOKIE=fixture; Expires=Fri, 09 Jun 1995 11:59:00 GMT"}, 0},
 		{"malformed expiry", "", 200, ErrInvalidReply, []string{"SVPNCOOKIE=fixture; Expires = invalid"}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -731,6 +732,7 @@ func TestRejectedLoginLogsOut(t *testing.T) {
 			_, opts := fakeGateway(t, func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/remote/logincheck":
+					w.Header().Set("Date", cookieGatewayDate)
 					cookies := tc.cookies
 					if cookies == nil {
 						cookies = []string{"SVPNCOOKIE=fixture"}
@@ -893,36 +895,52 @@ func TestCookieOnlyEmptyBody(t *testing.T) {
 	}
 }
 
-// TestCookieExpiry covers cookie-date formats and distinguishes clearing from malformed directives.
+// cookieGatewayDate fixes the response clock for cookie classification tests.
+const cookieGatewayDate = "Fri, 09 Jun 1995 12:00:00 GMT"
+
+// TestCookieExpiry covers gateway-relative expiry and rejects malformed directives.
 func TestCookieExpiry(t *testing.T) {
 	for _, tc := range []struct {
-		name, cookie, want string
-		invalid            bool
+		name, date, cookie, want string
+		invalid                  bool
 	}{
-		{"rfc1123 future", "fixture; Expires=Tue, 09 Jun 2037 10:18:14 GMT", "fixture", false},
-		{"rfc850 future", "fixture; Expires=Tuesday, 09-Jun-37 10:18:14 GMT", "fixture", false},
-		{"asctime future", "fixture; Expires=Tue Jun  9 10:18:14 2037", "fixture", false},
-		{"dash future", "fixture; Expires=Tue, 09-Jun-2037 10:18:14 GMT", "fixture", false},
-		{"rfc1123 past", "; Expires=Fri, 09 Jun 1995 10:18:14 GMT", "", false},
-		{"rfc850 past", "; Expires=Friday, 09-Jun-95 10:18:14 GMT", "", false},
-		{"asctime past", "; Expires=Fri Jun  9 10:18:14 1995", "", false},
-		{"dash past", "fixture; Expires=Fri, 09-Jun-1995 10:18:14 GMT", "", true},
-		{"negative max age", "; Max-Age=-1", "", false},
-		{"negative max age nonempty", "fixture; Max-Age=-1", "", true},
-		{"zero max age quoted empty", `""; Max-Age=0`, "", false},
-		{"duplicate max age", "fixture; Max-Age=1; max-age=1", "", true},
-		{"duplicate expires", "fixture; Expires=09-Jun-2037 10:18:14; Expires=09-Jun-2037 10:18:14", "", true},
-		{"contradictory lifetime", "; Max-Age=0; Expires=09-Jun-2037 10:18:14", "", true},
-		{"invalid calendar date", "fixture; Expires=31-Feb-2037 10:18:14", "", true},
-		{"invalid time", "fixture; Expires=09-Jun-2037 24:18:14", "", true},
-		{"invalid year", "; Expires=09-Jun-1600 10:18:14", "", true},
-		{"missing time", "fixture; Expires=09-Jun-2037", "", true},
-		{"malformed max age", "fixture; Max-Age=+1", "", true},
-		{"non-HTTP whitespace in max age", "fixture; Max-Age=1\u00a0", "", true},
-		{"non-HTTP whitespace before date time", "fixture; Expires=\u00a010:18:14 09-Jun-2037", "", true},
+		{"rfc1123 future", cookieGatewayDate, "fixture; Expires=Fri, 09 Jun 1995 12:01:00 GMT", "fixture", false},
+		{"rfc850 future", "Friday, 09-Jun-95 12:00:00 GMT", "fixture; Expires=Friday, 09-Jun-95 12:01:00 GMT", "fixture", false},
+		{"asctime future", "Fri Jun  9 12:00:00 1995", "fixture; Expires=Fri Jun  9 12:01:00 1995", "fixture", false},
+		{"dash future", "Fri, 09-Jun-1995 12:00:00 GMT", "fixture; Expires=Fri, 09-Jun-1995 12:01:00 GMT", "fixture", false},
+		{"rfc1123 past", cookieGatewayDate, "; Expires=Fri, 09 Jun 1995 11:59:00 GMT", "", false},
+		{"rfc850 past", "Friday, 09-Jun-95 12:00:00 GMT", "fixture; Expires=Friday, 09-Jun-95 11:59:00 GMT", "", true},
+		{"asctime past", "Fri Jun  9 12:00:00 1995", "fixture; Expires=Fri Jun  9 11:59:00 1995", "", true},
+		{"dash past", "Fri, 09-Jun-1995 12:00:00 GMT", "fixture; Expires=Fri, 09-Jun-1995 11:59:00 GMT", "", true},
+		{"gateway date far ahead", "Fri, 01 Jan 2100 12:00:00 GMT", "fixture; Expires=Fri, 01 Jan 2100 11:59:00 GMT", "", true},
+		{"equals date", cookieGatewayDate, "fixture; Expires=Fri, 09 Jun 1995 12:00:00 GMT", "", true},
+		{"without date", "", "fixture; Expires=Fri, 09 Jun 1995 11:59:00 GMT", "fixture", false},
+		{"invalid date", "Fri, 31 Feb 1995 12:00:00 GMT", "fixture; Expires=Thu, 01 Jan 1970 00:00:00 GMT", "fixture", false},
+		{"zero max age", "", "fixture; Max-Age=0", "", true},
+		{"positive max age", "", "fixture; Max-Age=60", "fixture", false},
+		{"positive max age and expires without date", "", "fixture; Max-Age=60; Expires=Thu, 01 Jan 1970 00:00:00 GMT", "fixture", false},
+		{"zero max age and expires without date", "", "; Max-Age=0; Expires=09-Jun-2037 10:18:14", "", false},
+		{"negative max age", "", "; Max-Age=-1", "", false},
+		{"negative max age nonempty", "", "fixture; Max-Age=-1", "", true},
+		{"zero max age quoted empty", "", `""; Max-Age=0`, "", false},
+		{"duplicate max age", "", "; Max-Age=1; max-age=1", "", true},
+		{"duplicate expires", "", "; Expires=09-Jun-2037 10:18:14; Expires=09-Jun-2037 10:18:14", "", true},
+		{"contradictory lifetime", cookieGatewayDate, "; Max-Age=0; Expires=09-Jun-2037 10:18:14", "", true},
+		{"consistent live lifetime", cookieGatewayDate, "fixture; Max-Age=60; Expires=Fri, 09 Jun 1995 12:01:00 GMT", "fixture", false},
+		{"consistent clearing lifetime", cookieGatewayDate, "; Max-Age=0; Expires=Fri, 09 Jun 1995 11:59:00 GMT", "", false},
+		{"invalid calendar date", "", "fixture; Expires=31-Feb-2037 10:18:14", "", true},
+		{"invalid time", "", "fixture; Expires=09-Jun-2037 24:18:14", "", true},
+		{"invalid year", "", "; Expires=09-Jun-1600 10:18:14", "", true},
+		{"missing time", "", "fixture; Expires=09-Jun-2037", "", true},
+		{"malformed max age", "", "fixture; Max-Age=+1", "", true},
+		{"non-HTTP whitespace in max age", "", "fixture; Max-Age=1\u00a0", "", true},
+		{"non-HTTP whitespace before date time", "", "fixture; Expires=\u00a010:18:14 09-Jun-2037", "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res := &http.Response{Header: http.Header{"Set-Cookie": {"SVPNCOOKIE=" + tc.cookie}}}
+			if tc.date != "" {
+				res.Header.Set("Date", tc.date)
+			}
 			got, count, err := readCookie(res, "gateway.test")
 			want, wantCount := "", 0
 			if tc.want != "" {
@@ -952,6 +970,8 @@ func TestRejectedTransferFraming(t *testing.T) {
 		{"non-numeric length", "Content-Length: abc\r\n", "", "", 1},
 		{"non-numeric length with out-of-scope cookie", "Content-Length: abc\r\n", "; Path=/remote/logincheck", "", 0},
 		{"non-numeric length with expired cookie", "Content-Length: abc\r\n", "; Max-Age=0", "", 0},
+		{"non-numeric length with future expires", "Content-Length: abc\r\n", "; Expires=Fri, 09 Jun 1995 12:01:00 GMT", "", 1},
+		{"non-numeric length with past expires", "Content-Length: abc\r\n", "; Expires=Fri, 09 Jun 1995 11:59:00 GMT", "", 0},
 		{"length with chunked", "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n", "", "", 1},
 		{"duplicate fields", "Transfer-Encoding: chunked\r\ntransfer-encoding: chunked\r\n", "", "", 1},
 		{"coding list", "Transfer-Encoding: chunked, chunked\r\n", "", "", 1},
@@ -969,7 +989,7 @@ func TestRejectedTransferFraming(t *testing.T) {
 			if strings.Contains(tc.framing, "Transfer-Encoding:") {
 				body = "5\r\nret=1\r\n0\r\n" + tc.chunks + "\r\n"
 			}
-			data := "HTTP/1.1 200 OK\r\nSet-Cookie: " + cookie + tc.attributes + "\r\n" + tc.framing + "\r\n" + body
+			data := "HTTP/1.1 200 OK\r\nDate: " + cookieGatewayDate + "\r\nSet-Cookie: " + cookie + tc.attributes + "\r\n" + tc.framing + "\r\n" + body
 			wire := wireHTTP{reader: bufio.NewReader(strings.NewReader(data))}
 			if res, body, err := wire.reply(t.Context(), "/remote/fortisslvpn_xml", MaxConfigBytes); !errors.Is(err, ErrInvalidReply) || res != nil || body != nil {
 				t.Errorf("bounded page accepted invalid framing: invalid=%t, headers available=%t, body length=%d", errors.Is(err, ErrInvalidReply), res != nil, len(body))

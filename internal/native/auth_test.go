@@ -45,6 +45,9 @@ func TestAuthDecisionMatrix(t *testing.T) {
 		{passwordStage, 200, push, "SVPNCOOKIE=; path=/remote/login; expires=Thu, 01 Jan 1970 00:00:00 GMT", nil},
 		{passwordStage, 200, push, "SVPNCOOKIE=; domain=other.example; expires=Thu, 01 Jan 1970 00:00:00 GMT", nil},
 		{passwordStage, 200, push, `SVPNCOOKIE=""; Domain=other.example; Max-Age=-1`, nil},
+		{passwordStage, 200, push, "SVPNCOOKIE=; Path=/remote/logincheck; Domain=other.example", nil},
+		{passwordStage, 200, push, `SVPNCOOKIE=""; Expires=Fri, 09 Jun 1995 11:59:00 GMT`, nil},
+		{passwordStage, 200, push, "SVPNCOOKIE=; Expires=Fri, 09 Jun 1995 12:01:00 GMT", nil},
 		{passwordStage, 200, push, "SVPNCOOKIE=; Path=/remote/logincheck; Max-Age=0; Expires=invalid", ErrInvalidReply},
 		{passwordStage, 200, push, "SVPNCOOKIE=; Domain=other.example; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=1", ErrInvalidReply},
 		{passwordStage, 200, code, "SVPNCOOKIE=; mAx-AgE = 0 ", nil},
@@ -56,7 +59,7 @@ func TestAuthDecisionMatrix(t *testing.T) {
 		{passwordStage, 200, "", "SVPNCOOKIE=x; Expires = Thu, 01 Jan 1970 00:00:00 GMT", ErrInvalidReply},
 		{passwordStage, 200, "", "SVPNCOOKIE=x; Expires = invalid", ErrInvalidReply},
 		{passwordStage, 200, "", "SVPNCOOKIE=x; Expires= Fri, 01 Jan 2100 00:00:00 GMT", nil},
-		{passwordStage, 200, code, "SVPNCOOKIE=; Max-Age=2", ErrInvalidReply},
+		{passwordStage, 200, code, "SVPNCOOKIE=; Max-Age=2", nil},
 		{passwordStage, 200, code, "SVPNCOOKIE=x; Max-Age=0", ErrInvalidReply},
 		{passwordStage, 200, code, "SVPNCOOKIE=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=10", ErrInvalidReply},
 		{passwordStage, 200, "", "SVPNCOOKIE=x", nil},
@@ -131,7 +134,7 @@ func TestAuthDecisionMatrix(t *testing.T) {
 		{codeStage, 200, "ret=0", "", ErrCodeRejected},
 		{codeStage, 200, "ret=0&reqid=q", "", ErrInvalidReply},
 		{codeStage, 200, "ret=0,tokeninfo=,reqid=q,magic=m", "", nil}} {
-		res := &http.Response{StatusCode: tc.status, Header: make(http.Header)}
+		res := &http.Response{StatusCode: tc.status, Header: http.Header{"Date": {cookieGatewayDate}}}
 		if tc.cookie != "" {
 			res.Header.Add("Set-Cookie", tc.cookie)
 		}
@@ -147,6 +150,9 @@ func TestAuthDecisionMatrix(t *testing.T) {
 		}
 		if err == nil && (a.cookie != "") == (a.next != nil) || err != nil && a.next != nil {
 			t.Errorf("row %d: wrong successor ownership", i)
+		}
+		if tc.body == push && tc.want == nil && (a.next == nil || a.next.kind != tokenPush) {
+			t.Errorf("row %d: missing push continuation", i)
 		}
 		if errors.Is(err, ErrAuthentication) != (tc.want == ErrAuthentication) {
 			t.Errorf("row %d: wrong password rejection class", i)

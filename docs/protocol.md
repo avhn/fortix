@@ -130,10 +130,15 @@ Success requires HTTP 200 and one usable `SVPNCOOKIE` in the response headers,
 without duplicates. The cookie must contain nonempty cookie-octets, optionally
 wrapped in one matched quote pair, and preserves that quoting when sent back.
 Only SP and HTAB are trimmed around cookie and attribute names and values.
-`Expires` uses the RFC 6265 cookie-date format, including common legacy date
-spellings. A past `Expires` or nonpositive `Max-Age` cannot establish a session.
-With an empty value, it is a clearing directive regardless of `Domain` or `Path`.
-Malformed, duplicate, or contradictory expiry directives still reject the reply.
+`Expires` and the gateway's `Date` header use the RFC 6265 cookie-date parser,
+including common legacy date spellings. A nonempty cookie is expired and never
+sent if `Max-Age` is nonpositive or `Expires` is at or before a valid `Date`
+header. With no valid `Date` header, `Expires` is checked for syntax only. The
+client clock is never used to classify expiry or recheck it before sending.
+An empty value (quoted or unquoted) is a clearing directive regardless of expiry,
+`Domain`, or `Path`. Malformed or duplicate expiry attributes still reject the
+reply, as do `Max-Age` and `Expires` that give conflicting expiry decisions when
+`Date` is valid.
 For a nonempty cookie, `Domain`, if present, must match the configured
 gateway host case-insensitively, ignoring one leading dot. DNS suffixes must
 match at a label boundary; IP literals must match exactly. `Path`, if present,

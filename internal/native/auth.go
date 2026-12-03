@@ -324,7 +324,12 @@ func readCookie(res *http.Response, host string) (string, int, error) {
 	occurrences, usable := 0, 0
 	value := ""
 	invalid := false
-	now := time.Now()
+	var gatewayDate time.Time
+	if dates := res.Header.Values("Date"); len(dates) == 1 {
+		if date, ok := parseCookieDate(dates[0]); ok {
+			gatewayDate = date
+		}
+	}
 	for i, headers := range [...]http.Header{res.Header, res.Trailer} {
 		for _, line := range headers.Values("Set-Cookie") {
 			pair, attrs, _ := strings.Cut(line, ";")
@@ -338,7 +343,7 @@ func readCookie(res *http.Response, host string) (string, int, error) {
 			}
 			v = strings.Trim(v, httpOWS)
 			empty := v == "" || v == `""`
-			if !ok || !validCookieValue(v) || !validCookieAttrs(attrs, host, empty, now) {
+			if !ok || !validCookieValue(v) || !validCookieAttrs(attrs, host, empty, gatewayDate) {
 				invalid = true
 				continue
 			}
@@ -378,14 +383,15 @@ func validCookieValue(value string) bool {
 	return true
 }
 
-// validCookieAttrs requires consistent expiry and checks scope for cookies that can be sent.
-// An empty cookie is valid only as a clearing directive and its scope is ignored.
-func validCookieAttrs(attrs, host string, empty bool, now time.Time) bool {
+// validCookieAttrs rejects malformed, duplicate, or contradictory expiry attributes.
+// A zero gatewayDate means Expires can be validated but cannot determine expiry.
+// Empty cookies are clearing directives; only nonempty cookies must be live and in scope.
+func validCookieAttrs(attrs, host string, empty bool, gatewayDate time.Time) bool {
 	var haveAge, haveExpires, haveDomain, havePath bool
+	var ageExpired, expiresExpired bool
 	for attr := range strings.SplitSeq(attrs, ";") {
 		key, v, _ := strings.Cut(attr, "=")
 		v = strings.Trim(v, httpOWS)
-		var expired bool
 		switch strings.ToLower(strings.Trim(key, httpOWS)) {
 		case "expires":
 			when, ok := parseCookieDate(v)
@@ -393,7 +399,7 @@ func validCookieAttrs(attrs, host string, empty bool, now time.Time) bool {
 				return false
 			}
 			haveExpires = true
-			expired = !when.After(now)
+			expiresExpired = !gatewayDate.IsZero() && !when.After(gatewayDate)
 		case "max-age":
 			digits, negative := strings.CutPrefix(v, "-")
 			age, err := strconv.ParseUint(digits, 10, 63)
@@ -401,27 +407,23 @@ func validCookieAttrs(attrs, host string, empty bool, now time.Time) bool {
 				return false
 			}
 			haveAge = true
-			expired = negative || age == 0
+			ageExpired = negative || age == 0
 		case "domain":
 			if !empty && (haveDomain || !cookieDomainMatches(host, v)) {
 				return false
 			}
 			haveDomain = true
-			continue
 		case "path":
 			if !empty && (havePath || v != "/" && v != "/remote" && v != "/remote/") {
 				return false
 			}
 			havePath = true
-			continue
-		default:
-			continue
-		}
-		if empty != expired {
-			return false
 		}
 	}
-	return !empty || haveAge || haveExpires
+	if haveAge && haveExpires && !gatewayDate.IsZero() && ageExpired != expiresExpired {
+		return false
+	}
+	return empty || !ageExpired && !expiresExpired
 }
 
 // cookieDomainMatches allows equal hosts or a DNS suffix at a label boundary, never an IP suffix.
