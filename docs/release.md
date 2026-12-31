@@ -360,7 +360,7 @@ infer those outcomes from fixture-only checks.
 ## Unix release payload proof
 
 Run `bash scripts/check-release-unchanged.sh` before accepting Unix release
-payload equivalence. It compares a temporary detached `1b9a0d2` checkout with
+payload equivalence. It compares a temporary detached `2a95210` checkout with
 the current working tree, including uncommitted changes. `FORTIX_UNIX_BASE`
 overrides the baseline. No GoReleaser installation is required or attempted.
 The script requires `timeout` (or `gtimeout` on macOS) to bound each Go build.
