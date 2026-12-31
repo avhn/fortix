@@ -202,3 +202,20 @@ SHA512: 05d7b9337c8d277dc2a8bb5974d3a93cb0fc59687b6f65a972a848056e9341957c677499
 Homepage: https://github.com/avhn/fortix
 Description: FortiGate SSL VPN profile manager with a CLI and desktop tray.
 
+Package: fortix
+Architecture: amd64
+Version: 1.1.0
+Priority: optional
+Maintainer: Mert Dede <doganmertdede@gmail.com>
+Installed-Size: 19509
+Depends: iproute2
+Suggests: openfortivpn, ppp
+Filename: pool/main/fortix_1.1.0_linux_amd64.deb
+Size: 8348660
+MD5sum: 3ea4b439a2a1ad2c57c969c5f3615bb0
+SHA1: 044cffb66f58a1bbc8619a98a943e8443a791ef9
+SHA256: 7f5b7cf01e1e7277e07d458427c1a68242bd0f5deb214a2a0caa808fe6d3e7de
+SHA512: f7d5e50a38542ef9f54db1bdf1d910b28f4716d14f9c7f4fcea119ffc305ef463dd0075d9c9dfc10c200eafdb14967b0e23339ea2febda99cd30956c61c967d0
+Homepage: https://github.com/avhn/fortix
+Description: FortiGate SSL VPN profile manager with a CLI and desktop tray.
+
