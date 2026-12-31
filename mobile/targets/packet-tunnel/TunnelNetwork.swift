@@ -42,7 +42,7 @@ struct TunnelSettings: Decodable {
 
 /// Describes the physical path and resolves hosts with the system resolver.
 enum TunnelNetwork {
-  static let invalidRoute = NSError(domain: "com.rosary.fortix.tunnel", code: 2,
+  static let invalidRoute = NSError(domain: "com.github.avhn.fortix.tunnel", code: 2,
     userInfo: [NSLocalizedDescriptionKey: "The VPN supplied an invalid IPv4 route."])
 
   /// Encodes the core network document without reporting the tunnel as its own uplink.

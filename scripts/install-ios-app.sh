@@ -36,7 +36,7 @@ for TOOL in go bun node pod python3; do
     command -v "${TOOL}" >/dev/null || die "${TOOL} is required; see docs/mobile.md"
 done
 if [[ -n "${FORTIX_IOS_TEAM:-}" && -z "${FORTIX_IOS_BUNDLE_ID:-}" ]]; then
-    die 'Set FORTIX_IOS_BUNDLE_ID too, such as org.example.fortix: com.rosary.fortix belongs to another team.'
+    die 'Set FORTIX_IOS_BUNDLE_ID too, such as org.example.fortix: com.github.avhn.fortix belongs to another team.'
 fi
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STAGING="$(mktemp -d "${TMPDIR:-/tmp}/fortix-ios.XXXXXX")"

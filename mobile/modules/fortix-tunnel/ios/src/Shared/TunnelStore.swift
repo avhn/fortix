@@ -5,7 +5,7 @@ import Security
 public enum TunnelStore {
   /// The app's identifier, also inside the tunnel extension, whose own one extends it.
   public static let bundle: String = {
-    let own = Bundle.main.bundleIdentifier ?? "com.rosary.fortix"
+    let own = Bundle.main.bundleIdentifier ?? "com.github.avhn.fortix"
     return own.hasSuffix(extensionSuffix) ? String(own.dropLast(extensionSuffix.count)) : own
   }()
   public static let providerBundle = bundle + extensionSuffix
@@ -17,7 +17,7 @@ public enum TunnelStore {
   private static let used = "used"
 
   public static func error(_ detail: String) -> NSError {
-    NSError(domain: "com.rosary.fortix.tunnel", code: 1, userInfo: [NSLocalizedDescriptionKey: detail])
+    NSError(domain: "com.github.avhn.fortix.tunnel", code: 1, userInfo: [NSLocalizedDescriptionKey: detail])
   }
 
   public static func object(_ data: Data) throws -> [String: Any] {

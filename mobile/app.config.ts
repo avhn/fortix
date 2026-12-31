@@ -6,7 +6,7 @@ import type { ConfigContext, ExpoConfig } from 'expo/config';
  * through the app group and passwords through the keychain group.
  */
 function ios(config: Partial<ExpoConfig>): ExpoConfig['ios'] {
-  const bundleIdentifier = process.env.FORTIX_IOS_BUNDLE_ID || 'com.rosary.fortix';
+  const bundleIdentifier = process.env.FORTIX_IOS_BUNDLE_ID || 'com.github.avhn.fortix';
   return {
     ...config.ios,
     bundleIdentifier,
