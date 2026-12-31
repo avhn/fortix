@@ -177,7 +177,8 @@ func servePPP(conn net.Conn, reader io.Reader, respond func([]byte) []byte) {
 				replies = append(replies, control(protocol, ppp.ConfigureRequest, 71, offer))
 			}
 		case ppp.EchoRequest:
-			replies = append(replies, control(protocol, ppp.EchoReply, message.ID, message.Data))
+			// A peer answers with its own magic number, the one offered above.
+			replies = append(replies, control(protocol, ppp.EchoReply, message.ID, []byte{0, 0, 0, 42}))
 		case ppp.TerminateRequest:
 			_ = native.WriteFrame(conn, control(protocol, ppp.TerminateAck, message.ID, message.Data))
 			return

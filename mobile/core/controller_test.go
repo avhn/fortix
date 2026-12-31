@@ -49,6 +49,21 @@ func TestConnectAndStop(t *testing.T) {
 	}
 }
 
+// TestIdleTunnelStaysUp checks that answered keepalives keep a connection without traffic.
+func TestIdleTunnelStaysUp(t *testing.T) {
+	t.Parallel()
+	s := newSession(t)
+	s.engine.options.ppp.EchoInterval = 100 * time.Millisecond
+	s.start(s.gateway.pin, split)
+	s.until(stateConnected)
+	select {
+	case event := <-s.host.events:
+		t.Fatalf("idle tunnel changed: %+v", event)
+	case <-time.After(time.Second):
+	}
+	s.echo()
+}
+
 // TestReconnectKeepsInterface checks that a gateway-side EOF is repaired without the
 // user and without the OS interface, routes or DNS ever going away.
 func TestReconnectKeepsInterface(t *testing.T) {
