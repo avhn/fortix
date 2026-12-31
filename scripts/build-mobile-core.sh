@@ -33,7 +33,7 @@ case "${1}" in
         mkdir -p "${MODULE}/android/libs"
         # Google Play requires 16 KiB page alignment for native libraries.
         gomobile bind -target="${FORTIX_ANDROID_TARGETS:-android/arm64,android/arm,android/amd64}" -androidapi 26 \
-            -javapkg com.rosary.fortix -trimpath \
+            -javapkg com.github.avhn.fortix -trimpath \
             -ldflags '-s -w -extldflags=-Wl,-z,max-page-size=16384' \
             -o "${MODULE}/android/libs/core.aar" .
         ;;

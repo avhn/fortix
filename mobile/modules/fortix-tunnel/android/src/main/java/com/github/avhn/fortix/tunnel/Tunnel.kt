@@ -1,4 +1,4 @@
-package com.rosary.fortix.tunnel
+package com.github.avhn.fortix.tunnel
 
 import org.json.JSONObject
 
