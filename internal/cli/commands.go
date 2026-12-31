@@ -189,6 +189,7 @@ func parseCommand(args []string, output, helpOutput io.Writer) (command, error) 
 		fs.PrintDefaults()
 		if c.name == "trust" {
 			_, _ = fmt.Fprintln(&flagOutput, "Capture a fresh certificate rejection, display its identity, and confirm the pin. A rejected attempt is restarted; active tunnels are not interrupted.")
+			_, _ = fmt.Fprintln(&flagOutput, "trust reconnects and may send a push approval")
 		}
 	}
 	ordered, err := orderFlags(rest, fs)
@@ -510,12 +511,11 @@ func (r *runner) preferences() (userconfig.Config, error) {
 }
 
 // answer uses the keyring only for password challenges; codes always require hidden input.
-// Prompt cancellation stops the challenge and attempt; passwords are saved only after connection success.
+// Invalid replies allow up to three submissions for the same ID. Only an accepted password can be saved.
 func (r *runner) answer(event protocol.Event, save bool) error {
-	var secret string
+	var secret, key string
 	var err error
-	prompted := false
-	key := ""
+	prompted := true
 	switch event.Kind {
 	case "password":
 		key, err = r.credentialKey(event.Profile)
@@ -526,22 +526,32 @@ func (r *runner) answer(event protocol.Event, save bool) error {
 		if err != nil && !errors.Is(err, secrets.ErrNotFound) && !errors.Is(err, secrets.ErrUnavailable) {
 			return err
 		}
-		if err == nil {
-			break
-		}
-		fallthrough
+		prompted = err != nil
 	case "code":
-		prompted = true
-		secret, err = r.options.Prompt.Password(r.ctx, event.Kind+" for "+event.Profile+": ", false)
 	default:
 		return errors.New("helper sent an unknown credential challenge")
 	}
-	if err != nil {
-		r.cancelAttempt(event)
-		return err
-	}
-	if err := r.call(protocol.Request{Op: "answer", ChallengeID: event.ChallengeID, Secret: secret}, nil); err != nil {
-		return err
+	for tries := 1; ; tries++ {
+		if prompted {
+			secret, err = r.options.Prompt.Password(r.ctx, challengeLabel(event), false)
+			if err != nil {
+				r.cancelAttempt(event)
+				return err
+			}
+		}
+		err = r.call(protocol.Request{Op: "answer", ChallengeID: event.ChallengeID, Secret: secret}, nil)
+		if err == nil {
+			break
+		}
+		var rejected *client.OperationError
+		if !errors.As(err, &rejected) || rejected.Code != protocol.Invalid {
+			return err
+		}
+		if tries == 3 {
+			r.cancelAttempt(event)
+			return err
+		}
+		prompted = true
 	}
 	if event.Kind == "password" {
 		if r.credentials == nil {
@@ -556,15 +566,24 @@ func (r *runner) answer(event protocol.Event, save bool) error {
 	return nil
 }
 
-// cancelAttempt sends challenge cancellation and stops the profile even after invocation cancellation.
-// Cleanup has its own short deadline; failures warn that the helper may still be running the attempt.
+// challengeLabel allows fixed native code prompts, never arbitrary helper text.
+func challengeLabel(event protocol.Event) string {
+	if event.Kind == "code" {
+		switch event.Prompt {
+		case "Enter your second-factor code", "Code rejected. Enter a new second-factor code":
+			return event.Prompt + " for " + event.Profile + ": "
+		}
+	}
+	return event.Kind + " for " + event.Profile + ": "
+}
+
+// cancelAttempt cancels only the owned challenge, even after invocation cancellation.
+// A profile-wide down could stop a newer attempt if the challenge is already obsolete.
 func (r *runner) cancelAttempt(event protocol.Event) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.ctx), 2*time.Second)
 	defer cancel()
-	cancelErr := r.conn.Call(ctx, protocol.Request{Op: "cancel", ChallengeID: event.ChallengeID}, nil)
-	downErr := r.conn.Call(ctx, protocol.Request{Op: "down", Profile: event.Profile}, nil)
-	if downErr != nil {
-		_, _ = fmt.Fprintf(r.errout, "%s: attempt left running; use fortix down %s (%v)\n", event.Profile, event.Profile, errors.Join(cancelErr, downErr))
+	if err := r.conn.Call(ctx, protocol.Request{Op: "cancel", ChallengeID: event.ChallengeID}, nil); err != nil {
+		_, _ = fmt.Fprintf(r.errout, "%s: attempt left running; use fortix down %s (%v)\n", event.Profile, event.Profile, err)
 	}
 }
 
@@ -589,6 +608,11 @@ func (r *runner) finishCredential(event protocol.Event) error {
 	return nil
 }
 
+// certificateConfirmationRequired points callers to the explicit trust command.
+func certificateConfirmationRequired(profile string) error {
+	return fmt.Errorf("certificate requires confirmation; run fortix trust %s", profile)
+}
+
 // certificate prints the rejected certificate and sends only explicitly confirmed trust.
 // Declining returns a failure and leaves the stored pin unchanged.
 func (r *runner) certificate(event protocol.Event, trust, yes bool) error {
@@ -596,7 +620,7 @@ func (r *runner) certificate(event protocol.Event, trust, yes bool) error {
 		return err
 	}
 	if !trust {
-		return fmt.Errorf("%s: certificate requires confirmation; run fortix trust %s", event.Profile, event.Profile)
+		return fmt.Errorf("%s: %w", event.Profile, certificateConfirmationRequired(event.Profile))
 	}
 	if !yes {
 		confirmed, err := r.options.Prompt.Confirm(r.ctx, "Trust this certificate for "+event.Profile+"?")
@@ -610,17 +634,173 @@ func (r *runner) certificate(event protocol.Event, trust, yes bool) error {
 	return r.call(protocol.Request{Op: "trust", Profile: event.Profile, Digest: event.Digest}, nil)
 }
 
+// upInactivity bounds the gap between events from attempts initiated by this caller.
+const upInactivity = 5 * time.Minute
+
+// errUpInactive distinguishes an idle wait from cancellation of the invocation.
+var errUpInactive = errors.New("connection attempt inactive for five minutes")
+
+// renewUpWait starts a fresh inactivity budget shared by event waits and prompts.
+// The caller stops the previous budget before renewing it.
+func (r *runner) renewUpWait(parent context.Context) context.CancelFunc {
+	ctx, cancel := context.WithTimeoutCause(parent, upInactivity, errUpInactive)
+	r.ctx = ctx
+	return cancel
+}
+
+// upQueue records whether stopping was observed before or after the up request.
+// A post-up stopping snapshot alone can also mean a fresh start is already stopping.
+type upQueue uint8
+
+// Queue states distinguish a possible reservation from one confirmed by ordered events.
+const (
+	notQueued upQueue = iota
+	possiblyQueued
+	confirmedQueue
+)
+
+// pendingUp tracks an observed generation or a reservation waiting for its successor.
+// Only an initiated state or snapshot can establish ownership for private responses.
+type pendingUp struct {
+	attempt       uint64
+	queue         upQueue
+	owned         bool
+	sawWantedStop bool
+}
+
+// terminalState reports whether a visible outcome completes a connection wait.
+func terminalState(state string) bool {
+	return state == "connected" || state == "failed" || state == "disconnected"
+}
+
+// queueStopped reports queue failures that do not require explicit certificate trust.
+func queueStopped(state, detail string, wanted bool) bool {
+	return terminalState(state) || state == "backoff" ||
+		(state == "stopping" && (!wanted || detail == "network cleanup failed"))
+}
+
+// follow filters events by generation and verifies ambiguous queue cancellations.
+// Initiated stopping events can confirm a reservation, but never own the old challenge.
+func (r *runner) follow(p *pendingUp, e protocol.Event) (bool, error) {
+	if e.Attempt != p.attempt {
+		if p.queue == notQueued || e.Attempt < p.attempt || e.Type != "state" {
+			return false, nil
+		}
+		if e.Attempt == p.attempt+1 && e.State == "starting" && e.Initiated {
+			*p = pendingUp{attempt: e.Attempt, owned: true}
+			return true, nil
+		}
+		if e.Attempt > p.attempt+1 || e.State == "starting" {
+			return false, errors.New("queued start was superseded")
+		}
+		return false, nil
+	}
+	if e.Type != "state" {
+		return p.owned, nil
+	}
+	if !p.owned && e.Initiated {
+		if e.State == "starting" && p.queue != confirmedQueue {
+			p.queue, p.owned = notQueued, true
+		} else if e.State == "stopping" {
+			p.queue = confirmedQueue
+		}
+	}
+	if p.queue != notQueued {
+		if e.State == "stopping" {
+			if e.Wanted {
+				p.sawWantedStop = true
+			} else if !e.Initiated {
+				return false, r.recheckQueuedStop(e)
+			}
+		}
+		// The same attempt needs explicit trust even if only a snapshot showed it stopping.
+		if e.State == "waiting_trust" {
+			return false, certificateConfirmationRequired(e.Profile)
+		}
+		if (e.Initiated || p.sawWantedStop || e.State == "failed" || e.State == "disconnected") && queueStopped(e.State, e.Detail, e.Wanted) {
+			return false, fmt.Errorf("queued start did not proceed (%s %q)", e.State, e.Detail)
+		}
+		return e.Initiated, nil
+	}
+	if !p.owned && !e.Initiated && e.State == "waiting_trust" {
+		return false, certificateConfirmationRequired(e.Profile)
+	}
+	return true, nil
+}
+
+// recheckQueuedStop distinguishes a buffered Down from a lost queue using fresh status.
+// The helper uses the predecessor's initiator, which need not be the reserving connection.
+// A live queue or initiated successor leaves ownership to the ordered event stream.
+func (r *runner) recheckQueuedStop(e protocol.Event) error {
+	var entries []statusEntry
+	if err := r.call(protocol.Request{Op: "status"}, &entries); err != nil {
+		return err
+	}
+	state, detail := e.State, e.Detail
+	for _, s := range entries {
+		if s.Profile != e.Profile {
+			continue
+		}
+		switch {
+		case s.Attempt == e.Attempt+1 && s.Initiated:
+			return nil
+		case s.Attempt == e.Attempt && s.State == "stopping" && !queueStopped(s.State, s.Detail, s.Wanted):
+			return nil
+		case s.Attempt == e.Attempt && s.State == "waiting_trust":
+			return certificateConfirmationRequired(s.Profile)
+		}
+		state, detail = s.State, s.Detail
+		break
+	}
+	return fmt.Errorf("queued start did not proceed (%s %q)", state, detail)
+}
+
+// applySnapshot resolves ownership or a lost queue from the status after up.
+// An initiated successor is authoritative even if neither snapshot saw the predecessor stopping.
+func (p *pendingUp) applySnapshot(s statusEntry) error {
+	switch {
+	case s.Attempt > p.attempt:
+		if !s.Initiated {
+			return fmt.Errorf("queued start did not proceed (%s %q)", s.State, s.Detail)
+		}
+		*p = pendingUp{attempt: s.Attempt, owned: true}
+	case s.Attempt == p.attempt && p.queue != notQueued && s.State == "waiting_trust":
+		return certificateConfirmationRequired(s.Profile)
+	case p.queue == confirmedQueue:
+		if s.Attempt != p.attempt || queueStopped(s.State, s.Detail, s.Wanted) {
+			return fmt.Errorf("queued start did not proceed (%s %q)", s.State, s.Detail)
+		}
+	case s.Attempt == p.attempt:
+		switch s.State {
+		case "stopping":
+			if queueStopped(s.State, s.Detail, s.Wanted) {
+				return fmt.Errorf("start stopped (%s %q)", s.State, s.Detail)
+			}
+			// The predecessor can be owned by another connection; the successor must be ours.
+			p.queue = confirmedQueue
+			if s.Initiated {
+				p.queue = possiblyQueued
+			}
+		case "waiting_trust":
+			if !p.owned && p.queue == notQueued && !s.Initiated {
+				return certificateConfirmationRequired(s.Profile)
+			}
+			// Wait for the ordered starting event before accepting the certificate.
+		default:
+			p.owned = s.Initiated
+		}
+	}
+	return nil
+}
+
 // up subscribes before starting selected attempts and waits for their terminal outcomes.
-// Generations filter unrelated events; an initial status snapshot covers already-connected profiles.
+// Generations filter unrelated events; snapshots cover already-connected profiles and queued starts.
 // Trust recaptures a rejected certificate because the protocol has no certificate snapshot operation.
 func (r *runner) up(c command) error {
 	cfg, err := r.preferences()
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(r.ctx, 5*time.Minute)
-	defer cancel()
-	r.ctx = ctx
 	if err := r.call(protocol.Request{Op: "subscribe"}, nil); err != nil {
 		return err
 	}
@@ -638,39 +818,33 @@ func (r *runner) up(c command) error {
 		_, err := fmt.Fprintln(r.errout, "no profiles")
 		return err
 	}
+	var entries []statusEntry
+	if err := r.call(protocol.Request{Op: "status"}, &entries); err != nil {
+		return err
+	}
+	before := make(map[string]statusEntry, len(entries))
+	for _, entry := range entries {
+		before[entry.Profile] = entry
+	}
 	if c.name == "trust" {
-		var entries []statusEntry
-		if err := r.call(protocol.Request{Op: "status"}, &entries); err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			if entry.Profile != ids[0] {
-				continue
-			}
-			if entry.State == "waiting_trust" {
+		if entry, ok := before[ids[0]]; ok {
+			switch entry.State {
+			case "waiting_trust":
 				if err := r.call(protocol.Request{Op: "down", Profile: ids[0]}, nil); err != nil {
 					return err
 				}
-			} else if entry.State != "disconnected" && entry.State != "failed" {
+			case "disconnected", "failed":
+			default:
 				return errors.New("trust requires a disconnected, failed, or certificate-rejected profile")
 			}
 		}
 	}
-	rejected := make(map[string]bool)
-	if c.name == "up" && len(ids) != 0 {
-		var entries []statusEntry
-		if err := r.call(protocol.Request{Op: "status"}, &entries); err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			rejected[entry.Profile] = entry.State == "waiting_trust"
-		}
-	}
-	pending := make(map[string]uint64)
+	pending := make(map[string]*pendingUp)
 	var failures []error
 	for _, id := range ids {
-		if rejected[id] {
-			failures = append(failures, fmt.Errorf("%s: certificate requires confirmation; run fortix trust %s", id, id))
+		entry := before[id]
+		if c.name == "up" && entry.State == "waiting_trust" {
+			failures = append(failures, fmt.Errorf("%s: %w", id, certificateConfirmationRequired(id)))
 			continue
 		}
 		var result struct {
@@ -680,7 +854,11 @@ func (r *runner) up(c command) error {
 			failures = append(failures, fmt.Errorf("%s: %w", id, err))
 			continue
 		}
-		pending[id] = result.Attempt
+		p := &pendingUp{attempt: result.Attempt}
+		if entry.Attempt == result.Attempt && entry.State == "stopping" {
+			p.queue = confirmedQueue
+		}
+		pending[id] = p
 	}
 	var snapshot []statusEntry
 	if len(pending) != 0 {
@@ -688,9 +866,18 @@ func (r *runner) up(c command) error {
 			return err
 		}
 	}
-	last := make(map[string]string)
+	last := make(map[string]stateDetail)
 	for _, entry := range snapshot {
-		if attempt, ok := pending[entry.Profile]; ok && entry.Attempt == attempt && (entry.State == "connected" || entry.State == "failed" || entry.State == "disconnected") {
+		p := pending[entry.Profile]
+		if p == nil || entry.Attempt < p.attempt {
+			continue
+		}
+		if err := p.applySnapshot(entry); err != nil {
+			delete(pending, entry.Profile)
+			failures = append(failures, fmt.Errorf("%s: %w", entry.Profile, err))
+			continue
+		}
+		if entry.Attempt == p.attempt && terminalState(entry.State) {
 			if err := r.transition(protocol.Event{Profile: entry.Profile, State: entry.State, Detail: entry.Detail}, last); err != nil {
 				return err
 			}
@@ -700,21 +887,33 @@ func (r *runner) up(c command) error {
 			}
 		}
 	}
-	for len(pending) != 0 {
+	parent := r.ctx
+	cancel := r.renewUpWait(parent)
+	defer func() { cancel(); r.ctx = parent }()
+	for len(pending) != 0 && r.ctx.Err() == nil {
 		select {
-		case <-ctx.Done():
-			return errors.Join(append(failures, ctx.Err())...)
+		case <-r.ctx.Done():
+			continue
 		case event, ok := <-r.conn.Events():
 			if !ok {
 				return errors.Join(append(failures, r.conn.Err())...)
 			}
-			attempt, wanted := pending[event.Profile]
-			if !wanted || event.Attempt < attempt {
+			p := pending[event.Profile]
+			if p == nil || r.ctx.Err() != nil {
 				continue
 			}
-			// A trust operation starts the next generation; other unsolicited generations are ignored.
-			if event.Attempt != attempt {
+			accepted, err := r.follow(p, event)
+			if err != nil {
+				failures = append(failures, fmt.Errorf("%s: %w", event.Profile, err))
+				delete(pending, event.Profile)
 				continue
+			}
+			if !accepted {
+				continue
+			}
+			if p.owned || (p.queue != notQueued && event.Initiated) {
+				cancel()
+				cancel = r.renewUpWait(parent)
 			}
 			switch event.Type {
 			case "challenge":
@@ -728,13 +927,13 @@ func (r *runner) up(c command) error {
 					failures = append(failures, err)
 					delete(pending, event.Profile)
 				} else {
-					pending[event.Profile] = event.Attempt + 1
+					*p = pendingUp{attempt: event.Attempt + 1}
 				}
 			case "state":
 				if err := r.transition(event, last); err != nil {
 					return err
 				}
-				if event.State == "connected" || event.State == "failed" || event.State == "disconnected" {
+				if terminalState(event.State) {
 					if err := r.finishCredential(event); err != nil {
 						return err
 					}
@@ -746,15 +945,29 @@ func (r *runner) up(c command) error {
 			}
 		}
 	}
+	if errors.Is(context.Cause(r.ctx), errUpInactive) {
+		for _, id := range ids {
+			if pending[id] != nil {
+				_, _ = fmt.Fprintf(r.errout, "%s: attempt left running; use fortix down %s\n", id, id)
+			}
+		}
+		failures = append(failures, errUpInactive)
+	} else if len(pending) != 0 && r.ctx.Err() != nil {
+		failures = append(failures, r.ctx.Err())
+	}
 	return errors.Join(failures...)
 }
 
-// transition prints each distinct state once, quoting helper detail to avoid terminal control sequences.
-func (r *runner) transition(event protocol.Event, last map[string]string) error {
-	if last[event.Profile] == event.State {
+// stateDetail identifies a visible status update even if its phase has not changed.
+type stateDetail struct{ state, detail string }
+
+// transition suppresses duplicate status updates and quotes helper detail for terminal safety.
+func (r *runner) transition(event protocol.Event, last map[string]stateDetail) error {
+	next := stateDetail{event.State, event.Detail}
+	if last[event.Profile] == next {
 		return nil
 	}
-	last[event.Profile] = event.State
+	last[event.Profile] = next
 	if event.Detail == "" {
 		_, err := fmt.Fprintf(r.out, "%s: %s\n", event.Profile, event.State)
 		return err

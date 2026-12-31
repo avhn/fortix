@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// TestBackendDefaults verifies omission resolves only after MFA is defaulted and that
+// TestBackendDefaults verifies every MFA mode defaults to native and that
 // explicit backend choices survive defaulting, serialization, and decoding.
 func TestBackendDefaults(t *testing.T) {
 	for _, mode := range []string{"", "none", "push", "prompt", "totp", "static"} {
@@ -18,24 +18,23 @@ func TestBackendDefaults(t *testing.T) {
 				p.ApplyDefaults()
 				want := selected
 				if want == "" {
-					want = "openfortivpn"
-					if mode == "" || mode == "none" {
-						want = "native"
-					}
+					want = "native"
 				}
 				if p.Backend != want {
 					t.Fatalf("backend = %q, want %q", p.Backend, want)
 				}
-				invalid := want == "native" && p.MFA.Mode != "none"
-				if err := p.Validate(); (err != nil) != invalid || (invalid && !hasField(err, "backend")) {
-					t.Fatalf("validate = %v, invalid = %v", err, invalid)
+				if err := p.Validate(); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "totp" && (*p.MFA.Digits != 6 || *p.MFA.Period != 30 || *p.MFA.Algorithm != "SHA1") {
+					t.Fatal("unexpected TOTP defaults")
 				}
 				data, err := json.Marshal(p)
 				if err != nil {
 					t.Fatal(err)
 				}
 				decoded, err := Decode(bytes.NewReader(data))
-				if (err != nil) != invalid || (!invalid && decoded.Backend != want) {
+				if err != nil || decoded.Backend != want {
 					t.Fatalf("decode = %+v, %v", decoded, err)
 				}
 				p.ApplyDefaults()
@@ -57,10 +56,10 @@ func TestOmittedBackendWire(t *testing.T) {
 	}{
 		{"omitted", "", "native", false},
 		{"empty", `"backend":"",`, "native", false},
-		{"omitted push", `"mfa":{"mode":"push"},`, "openfortivpn", false},
+		{"omitted push", `"mfa":{"mode":"push"},`, "native", false},
 		{"native", `"backend":"native",`, "native", false},
 		{"external", `"backend":"openfortivpn",`, "openfortivpn", false},
-		{"native push", `"backend":"native","mfa":{"mode":"push"},`, "", true},
+		{"native push", `"backend":"native","mfa":{"mode":"push"},`, "native", false},
 		{"unknown", `"backend":"other",`, "", true},
 		{"null", `"backend":null,`, "", true},
 		{"duplicate", `"backend":"native","backend":"openfortivpn",`, "", true},

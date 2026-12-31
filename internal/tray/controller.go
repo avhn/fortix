@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/avhn/fortix/internal/backend"
 	"github.com/avhn/fortix/internal/client"
 	"github.com/avhn/fortix/internal/paths"
 	"github.com/avhn/fortix/internal/profile"
@@ -86,18 +87,23 @@ type task struct {
 	event         protocol.Event
 	bypassKeyring bool
 	key           string
+	tries         int
+}
+
+// pendingPrompt identifies the current dialog and cancels it if superseded.
+type pendingPrompt struct {
+	ctx  context.Context
+	stop context.CancelFunc
 }
 
 // response carries a private dialog result back to the controller, never to logs.
 type response struct {
-	ctx       context.Context
-	event     protocol.Event
+	task
 	secret    string
 	confirmed bool
 	save      bool
 	human     bool
 	keyring   bool
-	key       string
 	err       error
 }
 
@@ -201,7 +207,7 @@ func call(ctx context.Context, conn Connection, request protocol.Request, out an
 
 // refresh loads profile names, endpoint-bound keys and current helper intent.
 // Snapshots replace stale wanted state, including sessions started from the CLI.
-func (c *controller) refresh(ctx context.Context, conn Connection, pending map[string]context.CancelFunc) error {
+func (c *controller) refresh(ctx context.Context, conn Connection, pending map[string]pendingPrompt) error {
 	var entries []entry
 	if err := call(ctx, conn, protocol.Request{Op: "profile.list"}, &entries); err != nil {
 		return err
@@ -240,7 +246,7 @@ func (c *controller) refresh(ctx context.Context, conn Connection, pending map[s
 					c.started[p.ID] = s.Attempt
 				}
 				c.attempts[p.ID] = s.Attempt
-				if pending[p.ID] == nil {
+				if pending[p.ID].ctx == nil {
 					p.PendingPassword = p.State == session.WaitingPassword || p.State == session.WaitingCode || p.State == session.WaitingTrust
 				}
 				break
@@ -265,11 +271,11 @@ func (c *controller) connected(ctx context.Context, conn Connection) (quit, heal
 	done := make(chan struct{})
 	go func() { defer close(done); c.prompts(ctx, tasks, replies) }()
 	defer func() { cancel(); <-done }()
-	pending := make(map[string]context.CancelFunc)
+	pending := make(map[string]pendingPrompt)
 	credentials := make(map[string]response)
 	defer func() {
-		for _, stop := range pending {
-			stop()
+		for _, prompt := range pending {
+			prompt.stop()
 		}
 	}()
 	if err := call(ctx, conn, protocol.Request{Op: "subscribe"}, nil); err != nil {
@@ -326,8 +332,8 @@ func (c *controller) connected(ctx context.Context, conn Connection) (quit, heal
 				c.started[e.Profile] = e.Attempt
 			}
 			if e.Attempt > c.attempts[e.Profile] {
-				if stop := pending[e.Profile]; stop != nil {
-					stop()
+				if prompt := pending[e.Profile]; prompt.stop != nil {
+					prompt.stop()
 					delete(pending, e.Profile)
 				}
 				delete(credentials, e.Profile)
@@ -340,13 +346,13 @@ func (c *controller) connected(ctx context.Context, conn Connection) (quit, heal
 				p.Wanted = e.Wanted
 				p.CleanupPending = e.CleanupPending
 				if p.State != session.WaitingPassword && p.State != session.WaitingCode && p.State != session.WaitingTrust {
-					if stop := pending[e.Profile]; stop != nil {
-						stop()
+					if prompt := pending[e.Profile]; prompt.stop != nil {
+						prompt.stop()
 						delete(pending, e.Profile)
 					}
 					p.PendingPassword = false
 				}
-				if p.State == session.Failed {
+				if p.State == session.Failed && e.Code == backend.AuthenticationFailedCode {
 					if saved, ok := credentials[p.ID]; ok && saved.keyring && saved.event.Attempt == e.Attempt {
 						c.bypassKeyring[p.ID] = true
 					}
@@ -372,32 +378,36 @@ func (c *controller) connected(ctx context.Context, conn Connection) (quit, heal
 				}
 			case "challenge", "cert":
 				c.attempts[e.Profile] = e.Attempt
-				if stop := pending[e.Profile]; stop != nil {
-					stop()
+				if prompt := pending[e.Profile]; prompt.stop != nil {
+					prompt.stop()
 				}
 				taskCtx, stop := context.WithTimeout(ctx, 120*time.Second)
-				pending[e.Profile] = stop
+				pending[e.Profile] = pendingPrompt{ctx: taskCtx, stop: stop}
 				p.PendingPassword = false
 				c.render()
 				select {
-				case tasks <- task{ctx: taskCtx, event: e, bypassKeyring: c.bypassKeyring[e.Profile], key: c.keys[e.Profile]}:
+				case tasks <- task{ctx: taskCtx, event: e, bypassKeyring: c.bypassKeyring[e.Profile], key: c.keys[e.Profile], tries: 1}:
 				default:
 					stop()
+					delete(pending, e.Profile)
 					c.options.Report("Too many pending VPN prompts")
 				}
 			}
 		case r := <-replies:
 			p := c.find(r.event.Profile)
-			if r.ctx.Err() != nil || p == nil || r.event.Attempt != c.attempts[r.event.Profile] || pending[p.ID] == nil {
+			if p == nil || r.event.Attempt != c.attempts[r.event.Profile] || pending[p.ID].ctx != r.ctx {
 				continue
 			}
 			if r.human {
-				p.PendingPassword = true
-				c.render()
+				if r.ctx.Err() == nil {
+					p.PendingPassword = true
+					c.render()
+				}
 				continue
 			}
-			pending[p.ID]()
-			delete(pending, p.ID)
+			if err := r.ctx.Err(); err != nil {
+				r.err = err
+			}
 			p.PendingPassword = false
 			if r.event.Type == "cert" {
 				if r.err == nil && r.confirmed && p.State == session.WaitingTrust {
@@ -411,16 +421,34 @@ func (c *controller) connected(ctx context.Context, conn Connection) (quit, heal
 				}
 			} else {
 				request := protocol.Request{Op: "cancel", ChallengeID: r.event.ChallengeID}
-				if r.err == nil {
-					request.Op, request.Secret = "answer", r.secret
-				}
-				if err := call(ctx, conn, request, nil); err != nil {
+				if r.err != nil {
+					if call(ctx, conn, request, nil) != nil {
+						c.options.Report("VPN prompt response was not accepted")
+					}
+				} else if err := call(r.ctx, conn, protocol.Request{Op: "answer", ChallengeID: r.event.ChallengeID, Secret: r.secret}, nil); err != nil {
+					var rejected *client.OperationError
+					if errors.As(err, &rejected) && rejected.Code == protocol.Invalid {
+						if r.tries < 3 && r.ctx.Err() == nil {
+							retry := r.task
+							retry.tries++
+							select {
+							case tasks <- retry:
+								continue
+							default:
+							}
+						}
+						_ = call(ctx, conn, request, nil)
+					} else if r.ctx.Err() != nil {
+						_ = call(ctx, conn, request, nil)
+					}
 					c.options.Report("VPN prompt response was not accepted")
-				} else if r.err == nil && (r.save || r.keyring) {
+				} else if r.save || r.keyring {
 					// Retain password provenance only until this attempt succeeds or ends.
 					credentials[p.ID] = r
 				}
 			}
+			pending[p.ID].stop()
+			delete(pending, p.ID)
 			c.render()
 		}
 	}
@@ -444,44 +472,46 @@ func (c *controller) prompts(ctx context.Context, tasks <-chan task, replies cha
 		case <-ctx.Done():
 			return
 		case t := <-tasks:
-			if t.ctx.Err() != nil {
-				continue
-			}
-			e := t.event
-			r := response{ctx: t.ctx, event: e, key: t.key}
-			if e.Type == "cert" {
-				r.confirmed, r.err = c.options.Dialog.Confirm(t.ctx, "fortix certificate", fmt.Sprintf("Profile: %s\nSHA-256: %s\nSubject: %q\nIssuer: %q\nTrust this certificate and connect?", e.Profile, e.Digest, certificateText(e.Subject), certificateText(e.Issuer)))
-			} else {
-				if e.Kind == "password" && !t.bypassKeyring {
-					r.secret, r.err = c.options.Store.Get(t.key)
-					r.keyring = r.err == nil
-				} else {
-					r.err = secrets.ErrNotFound
-				}
-				if r.err != nil {
-					// Only a human dialog needs attention; keyring lookup is not a prompt.
-					select {
-					case replies <- response{ctx: t.ctx, event: e, human: true}:
-					case <-ctx.Done():
-						return
-					case <-t.ctx.Done():
-						continue
-					}
-					r.secret, r.err = c.options.Dialog.Password(t.ctx, "fortix: "+e.Profile, e.Prompt)
-					r.save = e.Kind == "password" && r.err == nil
-				}
-			}
-			if t.ctx.Err() != nil {
-				continue
-			}
+			r := c.prompt(t, replies)
 			select {
 			case replies <- r:
 			case <-ctx.Done():
 				return
-			case <-t.ctx.Done():
 			}
 		}
 	}
+}
+
+// prompt resolves one dialog response, reporting when human input is needed.
+// Expired tasks send their error so the controller can cancel the still-current challenge.
+func (c *controller) prompt(t task, replies chan<- response) response {
+	e := t.event
+	r := response{task: t, err: t.ctx.Err()}
+	if r.err != nil {
+		return r
+	}
+	if e.Type == "cert" {
+		r.confirmed, r.err = c.options.Dialog.Confirm(t.ctx, "fortix certificate", fmt.Sprintf("Profile: %s\nSHA-256: %s\nSubject: %q\nIssuer: %q\nTrust this certificate and connect?", e.Profile, e.Digest, certificateText(e.Subject), certificateText(e.Issuer)))
+		return r
+	}
+	// A retry must take new input rather than resubmitting a rejected value.
+	if e.Kind == "password" && !t.bypassKeyring && t.tries == 1 {
+		r.secret, r.err = c.options.Store.Get(t.key)
+		if r.err == nil {
+			r.keyring = true
+			return r
+		}
+	}
+	// Only a human dialog needs attention; keyring lookup is not a prompt.
+	select {
+	case replies <- response{task: t, human: true}:
+	case <-t.ctx.Done():
+		r.err = t.ctx.Err()
+		return r
+	}
+	r.secret, r.err = c.options.Dialog.Password(t.ctx, "fortix: "+e.Profile, e.Prompt)
+	r.save = e.Kind == "password" && r.err == nil
+	return r
 }
 
 // localAction changes user preferences atomically, even while the helper is down.

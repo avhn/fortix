@@ -84,6 +84,11 @@ func TestLogoutRecordedPeer(t *testing.T) {
 			}
 			mu.Lock()
 			defer mu.Unlock()
+			for _, address := range addresses[1:] {
+				if address != server.Listener.Addr().String() {
+					t.Error("re-resolved the gateway after login")
+				}
+			}
 			if logouts.Load() != 1 || len(addresses) < 2 || addresses[len(addresses)-1] != server.Listener.Addr().String() {
 				t.Fatalf("logout did not use recorded peer: logouts=%d addresses=%v", logouts.Load(), addresses)
 			}

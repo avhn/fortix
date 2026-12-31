@@ -152,12 +152,32 @@ struct ManagementView: View {
               .disabled(
                 !["disconnected", "failed"].contains(state?.state ?? "disconnected")
                   || state?.cleanupPending == true)
+            if profile.backend == "openfortivpn" {
+              Button("Switch to native") { model.requestNativeSwitch(profile) }
+                .disabled(!model.canSwitchToNative(profile))
+            }
             Button("Forget password") { model.perform { try await model.forget(profile.id) } }
             Button("Delete", role: .destructive) { deleting = profile }
           }.disabled(!model.reachable || model.busy)
         }.padding(.vertical)
       }
-    }.padding()
+    }
+    .padding()
+    .confirmationDialog(
+      "Switch \(model.nativeSwitchProfile?.name ?? "profile") to native?",
+      isPresented: Binding(
+        get: { model.nativeSwitchProfile != nil }, set: { if !$0 { model.cancelNativeSwitch() } }),
+      titleVisibility: .visible, presenting: model.nativeSwitchProfile
+    ) { profile in
+      Button("Switch to native") {
+        model.perform { try await model.switchToNative(profile.id) }
+      }.disabled(model.busy || !model.canSwitchToNative(profile))
+      Button("Cancel", role: .cancel) { model.cancelNativeSwitch() }
+    } message: { _ in
+      Text(
+        "Native handles passwords and FortiToken push or codes without openfortivpn. The change applies only to this profile. Cancel keeps openfortivpn."
+      )
+    }
   }
 
   /// ExportShared writes the selected profile, or all profiles, as a secret-free share file.
@@ -257,7 +277,11 @@ private struct ChallengeSheet: View {
           Toggle("Save password in Keychain after connecting", isOn: $remember)
         }
       }
-      if let message = model.message { Text(message) }
+      if let message = model.prompts.first(where: { $0.id == prompt.id })?.validationMessage
+        ?? model.message
+      {
+        Text(message)
+      }
       HStack {
         Button("Cancel and disconnect", role: .cancel) {
           secret = ""
@@ -355,7 +379,7 @@ private struct LogView: View {
   }
 }
 
-/// SettingsView makes installation, optional 2FA support, login-item enrollment, and removal explicit.
+/// SettingsView makes installation, optional backend setup, login-item enrollment, and removal explicit.
 private struct SettingsView: View {
   /// Model enforces serialized operations and verified clean shutdown before uninstall.
   @ObservedObject var model: AppModel
@@ -410,11 +434,11 @@ private struct SettingsView: View {
           }.disabled(model.busy)
         }
       }
-      Section("Optional 2FA support") {
+      Section("Optional openfortivpn backend") {
         Text(
-          "Password-only profiles use the native backend. To use push or codes, install openfortivpn separately, then choose its binary to add 2FA support."
+          "The native backend supports FortiToken push and codes. Add openfortivpn only if you need the legacy backend."
         )
-        Button("Add 2FA support...") { chooseBackend() }
+        Button("Add openfortivpn...") { chooseBackend() }
           .disabled(!installation.isInApplications || !model.reachable || model.busy)
       }
       Section("Uninstall") {
@@ -454,7 +478,7 @@ private struct SettingsView: View {
       model.perform {
         try await installation.addMFASupport(binary: url)
         model.message =
-          "2FA backend installed. Select openfortivpn or Automatic in the profile editor."
+          "openfortivpn installed. Select openfortivpn in the profile editor to use it."
       }
     }
   }

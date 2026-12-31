@@ -3,10 +3,12 @@ package session
 import (
 	"net/netip"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/avhn/fortix/internal/backend"
+	"github.com/avhn/fortix/internal/profile"
 )
 
 // nativeNegotiating returns an authenticated native attempt without touching the host.
@@ -141,30 +143,97 @@ func TestNativeIncompleteMetadata(t *testing.T) {
 	}
 }
 
-// TestNativeSecondFactorRejected checks native never falls back or prompts for a code
-// after credentials were sent; external callers retain their existing challenge path.
-func TestNativeSecondFactorRejected(t *testing.T) {
-	s, _ := apply(t, New("work", Options{Backend: "native", MFAMode: "none"}), Up, Starting)
-	s, effects := observe(t, s, backend.CredentialRequested{Request: backend.Request{Kind: backend.Password}}, WaitingPassword)
-	if !hasEffect(effects, EmitChallenge) {
-		t.Fatal("password challenge omitted")
+// TestCodeAnswerRestoresAuthBudget checks that only broker asks enter a human wait
+// when a push profile uses the default backend.
+func TestCodeAnswerRestoresAuthBudget(t *testing.T) {
+	p := profile.Profile{ID: "work", MFA: profile.MFA{Mode: "push"}}
+	p.ApplyDefaults()
+	s, _ := apply(t, New(p.ID, Options{Backend: p.Backend, MFAMode: p.MFA.Mode}), Up, Starting)
+	if !s.PushPermit {
+		t.Fatal("defaulted push profile did not receive a native permit")
 	}
-	s, _ = apply(t, s, CredentialsAnswered, Authenticating)
-	s, effects = observe(t, s, backend.CredentialRequested{Request: backend.Request{Kind: backend.Code}}, Stopping)
-	if s.Target != Failed || s.Failure != AuthFailure || !strings.Contains(s.Detail, "select openfortivpn") || hasEffect(effects, EmitChallenge) || hasEffect(effects, StartProcess) {
-		t.Fatal("native MFA silently continued or changed backend")
-	}
-	for _, phase := range []Phase{Negotiating, Configuring, Connected, Stopping, Backoff} {
-		t.Run(string(phase), func(t *testing.T) {
-			s := nativeReady(t)
-			s.Phase, s.Target = phase, Backoff
-			e := input(s, Output)
-			e.Observation = backend.CredentialRequested{Request: backend.Request{Kind: backend.Code}}
-			next, effects := Next(s, e)
-			if next.Failure != AuthFailure || !strings.Contains(next.Detail, "select openfortivpn") || (next.Phase == Stopping && next.Target != Failed) || hasEffect(effects, EmitChallenge) || hasEffect(effects, StartProcess) {
-				t.Fatal("late native MFA challenge was ignored or retried")
+	for i := range 3 {
+		e := input(s, Output)
+		e.Observation = backend.CredentialRequested{Request: backend.Request{Kind: backend.Code}}
+		next, effects := Next(s, e)
+		if !reflect.DeepEqual(s, next) || len(effects) != 0 {
+			t.Fatal("unbrokered prompt accepted")
+		}
+		e.Kind = Challenge
+		e.Request.Kind = backend.Code
+		s, effects = Next(s, e)
+		if i == 2 {
+			if s.Target != Failed || s.Detail != "second-factor code rejected" || !hasEffect(effects, CancelChallenge) {
+				t.Fatal("third code wait not stopped")
 			}
-		})
+			return
+		}
+		if s.Phase != WaitingCode || !hasEffect(effects, EmitChallenge) {
+			t.Fatal("missing code ask")
+		}
+		s, effects = apply(t, s, CredentialsAnswered, Authenticating)
+		if s.LastAnswer != backend.Code || !slices.ContainsFunc(effects, func(e Effect) bool { return e.Kind == StartTimer && e.Duration == s.Deadlines.Authenticate }) {
+			t.Fatal("code answer kept human timer")
+		}
+	}
+}
+
+// TestPushApprovalReplacesHumanTimer covers approval before allocation and a queued old deadline.
+func TestPushApprovalReplacesHumanTimer(t *testing.T) {
+	s, _ := apply(t, New("work", Options{Backend: "native", MFAMode: "push"}), Up, Starting)
+	s, _ = observe(t, s, backend.ConnectedToGateway{}, Authenticating)
+	s, _ = apply(t, s, StartPush, Authenticating)
+	old := input(s, Deadline)
+	old.TimerID = s.TimerID
+	s, effects := observe(t, s, backend.Authenticated{}, Negotiating)
+	if !slices.ContainsFunc(effects, func(e Effect) bool { return e.Kind == CancelTimer && e.TimerID == old.TimerID }) ||
+		!slices.ContainsFunc(effects, func(e Effect) bool {
+			return e.Kind == StartTimer && e.TimerID == s.TimerID && e.Duration == s.Deadlines.Negotiate
+		}) {
+		t.Fatal("approval did not replace the human timer with the negotiation timer")
+	}
+	if next, effects := Next(s, old); !reflect.DeepEqual(next, s) || len(effects) != 0 {
+		t.Fatal("old push deadline interrupted negotiation")
+	}
+	if next, effects := observe(t, s, backend.VPNAllocated{}, Negotiating); !reflect.DeepEqual(next, s) || len(effects) != 0 {
+		t.Fatal("allocation reset the negotiation budget")
+	}
+}
+
+// TestTrustDoesNotRefillSpentPermit checks both sides of trust before or after a push.
+func TestTrustDoesNotRefillSpentPermit(t *testing.T) {
+	for _, spend := range []bool{true, false} {
+		s, _ := apply(t, New("work", Options{Backend: "native", MFAMode: "push"}), Up, Starting)
+		s, _ = observe(t, s, backend.ConnectedToGateway{}, Authenticating)
+		if spend {
+			s, _ = apply(t, s, StartPush, Authenticating)
+			dup, effects := Next(s, input(s, StartPush))
+			if len(effects) != 0 || dup.PushPermit {
+				t.Fatal("duplicate push authorized")
+			}
+		}
+		digest := strings.Repeat("1", 64)
+		s, _ = observe(t, s, backend.CertificateRejected{Digest: digest}, Stopping)
+		s, _ = apply(t, s, ProcessExited, Stopping)
+		s, _ = apply(t, s, CleanupDone, WaitingTrust)
+		e := input(s, Trust)
+		e.Digest = digest
+		s, _ = Next(s, e)
+		if s.Phase != Starting || s.PushPermit == spend {
+			t.Fatal("trust changed permit")
+		}
+	}
+}
+
+// TestNativePushNeverBacksOff prevents automatic approval traffic after transport loss.
+func TestNativePushNeverBacksOff(t *testing.T) {
+	s := nativeReady(t)
+	s.Phase = Connected
+	s.MFAMode = "push"
+	s, _ = observe(t, s, backend.Outcome{Failure: TransportFailure}, Stopping)
+	s, _ = apply(t, s, CleanupDone, Failed)
+	if s.TimerActive {
+		t.Fatal("native push entered retry")
 	}
 }
 
@@ -242,5 +311,25 @@ func TestTypedOutcome(t *testing.T) {
 	s, _ = observe(t, s, backend.Outcome{Failure: AuthFailure}, Stopping)
 	if s.Target != Failed || s.Failure != AuthFailure {
 		t.Fatal("fatal terminal outcome retained reconnect")
+	}
+}
+
+// TestNativePasswordRejectionRequiresPasswordAnswer prevents stale rejection after a code.
+func TestNativePasswordRejectionRequiresPasswordAnswer(t *testing.T) {
+	s, _ := apply(t, New("work", Options{Backend: "native", MFAMode: "prompt"}), Up, Starting)
+	ask := input(s, Challenge)
+	ask.Request.Kind = backend.Password
+	s, _ = Next(s, ask)
+	s, _ = apply(t, s, CredentialsAnswered, Authenticating)
+	failed, _ := observe(t, s, backend.AuthFailed{}, Stopping)
+	if !failed.PasswordRejected || failed.Failure != AuthFailure {
+		t.Fatal("password rejection lost its cause")
+	}
+	ask.Request.Kind = backend.Code
+	s, _ = Next(s, ask)
+	s, _ = apply(t, s, CredentialsAnswered, Authenticating)
+	ignored, effects := observe(t, s, backend.AuthFailed{}, Authenticating)
+	if ignored.PasswordRejected || len(effects) != 0 {
+		t.Fatal("code answer marked as rejected password")
 	}
 }

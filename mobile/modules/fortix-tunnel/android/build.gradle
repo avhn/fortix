@@ -1,0 +1,21 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'com.rosary.fortix'
+version = '0.1.0'
+
+android {
+  namespace "com.rosary.fortix.tunnel"
+  defaultConfig {
+    minSdkVersion 26
+    versionCode 1
+    versionName "0.1.0"
+  }
+}
+
+dependencies {
+  // Built by scripts/build-mobile-core.sh and unpacked by Expo autolinking.
+  implementation project(":${project.name}\$core")
+}

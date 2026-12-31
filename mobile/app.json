@@ -1,0 +1,44 @@
+{
+  "expo": {
+    "name": "Fortix",
+    "slug": "fortix",
+    "scheme": "fortix",
+    "version": "0.1.0",
+    "orientation": "default",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "platforms": ["android"],
+    "android": {
+      "package": "com.rosary.fortix",
+      "allowBackup": false,
+      "adaptiveIcon": {
+        "backgroundColor": "#1b1e28",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "blockedPermissions": [
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE",
+        "android.permission.SYSTEM_ALERT_WINDOW",
+        "android.permission.VIBRATE"
+      ]
+    },
+    "plugins": [
+      ["expo-build-properties", { "android": { "minSdkVersion": 26 } }],
+      ["expo-font", {
+        "android": {
+          "fonts": [{
+            "fontFamily": "Inter",
+            "fontDefinitions": [
+              { "path": "./node_modules/@expo-google-fonts/inter/400Regular/Inter_400Regular.ttf", "weight": 400 },
+              { "path": "./node_modules/@expo-google-fonts/inter/600SemiBold/Inter_600SemiBold.ttf", "weight": 600 },
+              { "path": "./node_modules/@expo-google-fonts/inter/700Bold/Inter_700Bold.ttf", "weight": 700 }
+            ]
+          }]
+        }
+      }],
+      "./plugins/dialog-font"
+    ]
+  }
+}

@@ -95,8 +95,11 @@ sequenceDiagram
     participant Native as Native backend
     participant Gateway as Gateway
     Native->>Gateway: Verified TLS connection A
-    Native->>Gateway: POST /remote/logincheck
-    Gateway->>Native: SVPNCOOKIE
+    Native->>Gateway: POST /remote/logincheck with password form
+    Gateway->>Native: Login reply or continuation fields
+    Native->>Gateway: POST /remote/logincheck with reqid, token fields, magic, and ftmpush=1 or code/code2
+    Gateway->>Native: Pending, accepted, rejected, or expired reply
+    Gateway->>Native: SVPNCOOKIE after successful authentication
     Native->>Gateway: GET /remote/index
     Native->>Gateway: GET /remote/fortisslvpn
     Native->>Gateway: Close A, establish verified TLS B
@@ -106,12 +109,77 @@ sequenceDiagram
     Native->>Gateway: Best-effort GET /remote/logout on fresh verified TLS
 ```
 
-Native supports password-only gateways, with optional realm, not MFA or SAML.
-The login form supplies `username`, `credential`, `realm`, and `ajax=1` over
-HTTP/1.1 inside verified TLS. An accepted login must return a bounded, nonempty
-`SVPNCOOKIE`; no cookie is written to configuration or logs. Unexpected MFA
-returns an actionable failure to select openfortivpn, never an automatic
-credential resend through another backend. Redirects are not followed.
+Native supports password login and FortiToken continuation over verified TLS,
+with optional realm. The initial form supplies `username`, `credential`, `realm`,
+and `ajax=1`. A continuation posts `username`, `realm`, `reqid`, and any `polid`,
+`grp`, `portal`, and `peer` fields, plus `ftmpush=1` for one push or `code`,
+empty `code2`, and `magic` for a typed code. Redirects are not followed and
+credentials are never replayed through another backend.
+
+Bounded HTTP responses accept only `identity` content coding. Every
+`Content-Encoding` field is checked case-insensitively, ignoring HTTP whitespace
+around each comma-separated token and skipping empty elements. If present,
+`Transfer-Encoding` must be one `chunked` value with no `Content-Length` field.
+Identical repeated `Content-Length` fields count as one. Invalid lengths,
+including comma-separated values in a single field, are rejected before
+classification, as are unsupported codings and other invalid transfer framing.
+If all login header fields were parsed, they can still supply a cookie for
+logout even when HTTP response parsing fails.
+
+Success requires HTTP 200 and one usable `SVPNCOOKIE` in the response headers,
+without duplicates. The cookie must contain nonempty cookie-octets, optionally
+wrapped in one matched quote pair, and preserves that quoting when sent back.
+Only SP and HTAB are trimmed around cookie and attribute names and values.
+`Expires` uses the tolerant RFC 6265 cookie-date parser. A valid gateway `Date`
+is exactly one field whose entire value, after trimming SP and HTAB, is one
+strict HTTP-date (IMF-fixdate, RFC 850, or asctime). A nonempty cookie is expired
+and never sent if `Max-Age` is nonpositive or `Expires` is at or before that
+`Date`. Without a valid `Date`, `Expires` is checked for syntax only. The client
+clock is never used to classify expiry or recheck it before sending.
+An empty value (quoted or unquoted) is a clearing directive regardless of expiry,
+`Domain`, or `Path`. Malformed or duplicate expiry attributes still reject the
+reply, as do `Max-Age` and `Expires` that give conflicting expiry decisions when
+`Date` is valid.
+For a nonempty cookie, `Domain`, if present, must match the configured
+gateway host case-insensitively, ignoring one leading dot. DNS suffixes must
+match at a label boundary; IP literals must match exactly. `Path`, if present,
+must be `/`, `/remote`, or `/remote/`. An out-of-scope cookie is never sent,
+including for logout. Any `SVPNCOOKIE` in a `Set-Cookie` trailer rejects the
+reply. For a reply carrying a usable cookie, commas, ampersands, CR, and LF
+delimit segments throughout the bounded body.
+Each segment is trimmed of ASCII whitespace and any leading UTF-8 BOMs. The key
+is the text before the first `=`, matched case-insensitively after trimming ASCII
+whitespace around it. A `tokeninfo`, `reqid`, `magic`, `polid`, `chal_msg`, or
+`challenge` field, or a bare `challenge` segment, rejects the reply. `ret` may be
+absent or appear once with value exactly `1` after segment trimming. Other
+segments are inert, with no field-count or duplicate-key limit. This allows
+ordinary redirect parameters and HTML markup without exempting any part of the
+body from the scan.
+
+Parsed headers and trailers are considered together for duplicate detection and
+cleanup. On rejection, exactly one distinct usable cookie value is used only for
+one best-effort `GET /remote/logout`, even if repeated or found only in a trailer.
+No logout is attempted if multiple distinct usable values make the session
+ambiguous. A rejected reply never allocates a tunnel. Without a usable cookie,
+the strict parser skips leading ASCII whitespace and one leading UTF-8 BOM before
+parsing each segment and still matches keys case-sensitively. Explicit rejection
+maps to password, code, or push errors, and valid challenge fields permit only the
+matching continuation. An HTTP 401 with a `<form` start tag (case-insensitive,
+followed by ASCII whitespace, `>`, or `/`) is an unsupported challenge. Malformed
+or unsupported shapes fail closed.
+
+Push is sent at most once per explicit connect and is not automatically retried.
+An accepted push cookie ends the human approval wait and starts the negotiation
+budget before allocation. At most two code submissions are made per attempt.
+Continuation reuses the login socket, or opens a fresh verified TLS connection
+to the recorded peer before its first write. Unsolicited bytes before a
+continuation are an invalid gateway reply. A failed write is never replayed.
+No login cookie or reply body is logged.
+
+Fixed user-visible failures include `authentication rejected`, `second-factor
+code rejected`, `push not approved; reconnect in prompt mode to enter a code`,
+`second-factor session expired; reconnect`, `invalid gateway reply`, and `gateway
+refused sign-in`. Gateway response text is not included.
 
 TLS requires at least 1.2. Every connection accepts either valid system PKI and
 hostname or the explicitly trusted leaf DER SHA-256 digest. The login connection
@@ -153,5 +221,5 @@ forwarded. See [routing policy](profiles.md#routes-and-dns-behavior).
 Stopping cancels forwarding, attempts bounded PPP termination and remote logout,
 and performs owned-resource cleanup before reporting clean disconnection.
 Remote logout is best effort: local cleanup success is not proof that the
-remote gateway invalidated its session. Native MFA, SAML, client certificates,
-DTLS, IPv6, and compression remain unsupported.
+remote gateway invalidated its session. SAML, client certificates, HTML/RADIUS
+form challenges, DTLS, IPv6, and compression remain unsupported.

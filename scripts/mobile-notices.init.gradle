@@ -1,0 +1,123 @@
+// Query the release variant without assembling or signing the app.
+import groovy.json.JsonOutput
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import org.gradle.api.artifacts.component.ProjectComponentIdentifier
+import org.gradle.maven.MavenModule
+import org.gradle.maven.MavenPomArtifact
+
+allprojects { project ->
+    if (project.path != ':app') return
+    def inventory = new File(System.getProperty('fortix.notices.inventory'))
+    project.gradle.projectsEvaluated {
+        project.tasks.named('createBundleReleaseJsAndAssets').configure { task ->
+            // Bundle with the same options as the APK, without reusing a map from another install.
+            def staging = inventory.parentFile
+            task.jsBundleDir.fileValue(new File(staging, 'bundle'))
+            task.resourcesDir.fileValue(new File(staging, 'resources'))
+            task.jsIntermediateSourceMapsDir.fileValue(new File(staging, 'intermediate-maps'))
+            task.jsSourceMapsDir.fileValue(new File(staging, 'maps'))
+            task.outputs.doNotCacheIf('Collect notices from the installed packages') { true }
+        }
+    }
+    project.tasks.register('collectFortixReleaseNotices') {
+        def bundle = project.tasks.named('createBundleReleaseJsAndAssets')
+        def mergeNative = project.tasks.named('mergeReleaseNativeLibs')
+        dependsOn(bundle, mergeNative)
+        doLast {
+            def runtime = project.configurations.getByName('releaseRuntimeClasspath')
+            // Project libraries publish multiple AGP artifact types; use the graph for
+            // those and the actual files for Maven modules (excluding metadata-only BOMs).
+            def artifacts = runtime.incoming.artifactView {
+                componentFilter { !(it instanceof ProjectComponentIdentifier) }
+            }.artifacts.artifacts
+            def modules = artifacts.groupBy {
+                def id = it.id.componentIdentifier
+                if (!(id instanceof ModuleComponentIdentifier)) {
+                    throw new GradleException("Unattributed Android release artifact: ${id.displayName}")
+                }
+                id
+            }
+            def poms = [:]
+            def factory = javax.xml.parsers.DocumentBuilderFactory.newInstance()
+            factory.setFeature('http://apache.org/xml/features/disallow-doctype-decl', true)
+            def parser = factory.newDocumentBuilder()
+            def xpath = javax.xml.xpath.XPathFactory.newInstance().newXPath()
+            // Query original POMs, including parent POMs that may supply inherited licenses.
+            def pending = modules.keySet()
+            while (pending) {
+                def query = project.dependencies.createArtifactResolutionQuery()
+                pending.each { id ->
+                    if (id instanceof ModuleComponentIdentifier) {
+                        query.forComponents(id)
+                    } else {
+                        query.forModule(*id.split(':'))
+                    }
+                }
+                def result = query.withArtifacts(MavenModule, MavenPomArtifact).execute()
+                def resolved = result.resolvedComponents.collectEntries { component ->
+                    def id = component.id
+                    def pom = component.getArtifacts(MavenPomArtifact).find {
+                        it instanceof org.gradle.api.artifacts.result.ResolvedArtifactResult
+                    }
+                    [("${id.group}:${id.module}:${id.version}".toString()): pom?.file]
+                }
+                def requested = pending
+                pending = [] as Set
+                requested.each { id ->
+                    def key = id instanceof ModuleComponentIdentifier ? "${id.group}:${id.module}:${id.version}".toString() : id
+                    def file = resolved[key]
+                    if (!file) {
+                        // Offline Gradle may have the descriptor from normal resolution but not
+                        // recognize it as a POM artifact. Use it only when there is one candidate.
+                        def (group, artifact, version) = key.split(':')
+                        def cache = new File(project.gradle.gradleUserHomeDir, "caches/modules-2/files-2.1/${group}/${artifact}/${version}")
+                        def cached = cache.listFiles()?.collect { new File(it, "${artifact}-${version}.pom") }?.findAll { it.isFile() }
+                        if (cached?.size() != 1) throw new GradleException("Missing or ambiguous Maven POM for ${key}")
+                        file = cached.first()
+                    }
+                    poms[key] = file.absolutePath
+                    def xml = parser.parse(file)
+                    def parentGroup = xpath.evaluate('/project/parent/groupId', xml)
+                    def license = xpath.evaluate('/project/licenses/license', xml)
+                    if (parentGroup && (!license || license.contains('${'))) {
+                        def parentArtifact = xpath.evaluate('/project/parent/artifactId', xml)
+                        def parentVersion = xpath.evaluate('/project/parent/version', xml)
+                        def parent = "${parentGroup}:${parentArtifact}:${parentVersion}".toString()
+                        if (!poms.containsKey(parent)) pending.add(parent)
+                    }
+                }
+            }
+            def nativeModules = modules.collectEntries { id, files ->
+                [("${id.group}:${id.module}:${id.version}".toString()): files.collect { it.file.absolutePath }]
+            }
+            def graph = runtime.incoming.resolutionResult
+            def unresolved = graph.allDependencies.find {
+                it instanceof org.gradle.api.artifacts.result.UnresolvedDependencyResult
+            }
+            if (unresolved) throw new GradleException("Unresolved Android release dependency: ${unresolved.requested}", unresolved.failure)
+            def local = graph.allComponents.collect { it.id }.findAll {
+                it instanceof ProjectComponentIdentifier && it != graph.root.id
+            }.collect { id ->
+                if (id.build != graph.root.id.build) {
+                    throw new GradleException("Unattributed Android release artifact: ${id.displayName}")
+                }
+                [path: id.projectPath, directory: project.rootProject.project(id.projectPath).projectDir.absolutePath]
+            }.unique()
+            def task = bundle.get()
+            def name = task.bundleAssetName.get()
+            def map = task.hermesEnabled.get() ?
+                new File(task.jsIntermediateSourceMapsDir.get().asFile, "${name}.packager.map") :
+                new File(task.jsSourceMapsDir.get().asFile, "${name}.map")
+            // Include project and generated libraries that do not come from a Maven AAR.
+            def mergedDir = new File(mergeNative.get().outputDir.get().asFile, 'lib')
+            def mergedNative = project.fileTree(mergedDir).matching { include '*/*.so' }.files.collect {
+                mergedDir.toPath().relativize(it.toPath()).toString().replace(File.separator, '/')
+            }.sort()
+            inventory.setText(JsonOutput.toJson([
+                sourceMap: map.absolutePath, modules: nativeModules, poms: poms, local: local, mergedNative: mergedNative,
+                gradleLicense: new File(project.gradle.gradleHomeDir, 'LICENSE').absolutePath,
+                ndkVersion: project.extensions.getByName('android').ndkVersion
+            ]), 'UTF-8')
+        }
+    }
+}

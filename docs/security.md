@@ -53,10 +53,37 @@ readable by non-members. Files are accessed
 through trusted directories with symlink, ownership, mode, and file-type checks.
 
 Backend selection is limited to `native` or `openfortivpn`; it cannot select an
-arbitrary executable. Native is password-only and rejects second-factor modes
-before dialing. Unexpected native MFA fails without silent backend fallback.
-Its HTTP headers/bodies, XML, TLS frames, and PPP negotiation are bounded;
-redirects and server error bodies are not replayed or exposed as diagnostics.
+arbitrary executable. Native supports password and standard FortiToken push/code
+continuations without silent backend fallback. Its HTTP headers/bodies, XML, TLS
+frames, and PPP negotiation are bounded; redirects and server error bodies are
+not replayed or exposed as diagnostics. Every nonempty `Content-Encoding`
+token in a bounded HTTP response must be `identity`, matched case-insensitively
+after trimming HTTP whitespace. Responses with `Transfer-Encoding` are rejected
+unless it is a single `chunked` value and `Content-Length` is absent. Identical
+repeated `Content-Length` fields count as one. Conflicting lengths reject the
+response; any cookie recovered from the login headers is for logout only.
+Login success requires HTTP 200 and exactly one usable `SVPNCOOKIE` in the
+headers, with no duplicates or `SVPNCOOKIE` trailers. A nonempty cookie is expired
+if `Max-Age` is nonpositive or `Expires` is at or before the gateway's valid
+`Date`. A valid `Date` is exactly one field containing one strict HTTP-date.
+Without it, `Expires` is checked only for syntax; the client clock is not used
+for cookie expiry. Cookies classified as expired, malformed, or out of scope
+are never sent back, even for logout. An empty value, quoted or unquoted, is a
+clearing directive regardless of expiry or scope and does not block an otherwise
+valid challenge. Malformed, duplicate, or contradictory expiry attributes still
+reject the reply. For nonempty cookies, `Domain` must match the configured
+gateway host and `Path` must cover `/remote/` when present.
+Only SP and HTAB are trimmed around cookie and attribute names and values. A
+usable cookie preserves its quoted or unquoted representation.
+For cookie-bearing replies, Native scans the whole bounded body at commas,
+ampersands, CR, and LF, trimming ASCII whitespace and any leading UTF-8 BOMs
+from each segment. Auth keys are matched case-insensitively after trimming ASCII
+whitespace around the key. Auth fields and a bare `challenge` segment reject
+the reply, except that one `ret` with value exactly `1` after segment trimming
+is allowed. Other segments are inert. Rejection never allocates a tunnel.
+Among parsed headers and trailers, a single distinct usable cookie is retained
+only for one best-effort `GET /remote/logout`, and no cookie is sent back if the
+usable values disagree.
 The native protocol is described in [protocol](protocol.md).
 
 For the optional backend, the helper constructs the openfortivpn argument list itself and executes it
@@ -122,9 +149,13 @@ sequenceDiagram
 4. The client reads the OS keyring for passwords, otherwise asks for hidden
    input. Codes use hidden input and are not saved.
 5. The secret crosses the local control socket. Native receives it in memory and
-   sends it only over verified TLS. Openfortivpn receives it through the
-   attempt-bound relay and Assuan pinentry exchange. A password prompt may occur
-   before gateway verification; this does not mean credentials have been sent.
+   sends it only over verified TLS. Owned request buffers are cleared after the
+   write, but Go, TLS, and IPC may retain copies. Openfortivpn receives secrets
+   through the attempt-bound relay and Assuan pinentry exchange. A password
+   prompt may occur before gateway verification; this does not mean credentials
+   have been sent.
+6. A native push requires the helper's one-use permit for that explicit attempt.
+   Push attempts never auto-reconnect; the user must explicitly connect again.
 
 Secrets are not placed in files, argv, child environment variables, or log
 messages. The keyring service is `fortix`; accounts bind the profile ID to a SHA-256 hash
@@ -236,6 +267,34 @@ Authentication rejection and certificate changes do not trigger automatic
 transport retry loops. Reconnecting the tray socket is distinct from restarting
 a VPN session and does not generate new authentication attempts by itself.
 
+## Android app
+
+The Android app has no helper and no root. The system's `VpnService` grants it the
+tunnel after one consent, only the system can bind that service, and the native
+backend runs inside the app's own sandbox.
+
+- **Password:** it is held in memory while the VPN runs, to sign in again after a drop.
+  When saved, it is encrypted with AES-256-GCM in the app's private
+  storage. The key is generated in the Android Keystore and cannot leave the phone,
+  app data is excluded from backups, and an entry is bound to its profile. It does
+  not ask for the screen lock, because reconnects also happen while the phone is
+  locked: someone who controls an unlocked or rooted phone can use the VPN.
+- **When it is dropped:** when you choose **Forget password**, when the gateway rejects it, when the gateway, port, realm
+  or username changes, when a different certificate is trusted after it has worked, and
+  when the profile is deleted.
+- **Certificates:** the phone's current system authorities are trusted, not ones a user
+  installed. Any other certificate stops the connection before a credential is sent, until you
+  confirm its fingerprint. Pins in imported files are
+  ignored.
+- **DNS:** while the VPN is on, listed domains are sent only to the VPN's servers and fail
+  while it is reconnecting. When it carries all traffic, so are all other names. This does
+  not hold when Android's Private DNS is set to a provider, which then receives every name
+  (the app warns), when a gateway names no DNS server in full routing, or after the VPN ends.
+- **Connection log:** holds states, networks and error messages, never credentials or
+  traffic, and leaves the phone only when you share it.
+
+Release APKs are signed with one key; Android refuses an update signed by another.
+
 ## Threat model and diagnostics
 
 In scope are unauthorized local socket callers, ambiguous or malicious protocol
@@ -257,6 +316,12 @@ redacted lines through the helper and opens a `0600` copy in a private user
 temporary directory. These snapshots remain until the tray exits normally;
 an abrupt termination may leave copies, so treat them as sensitive diagnostics.
 
+Native authentication failures use fixed diagnostics, never gateway-supplied
+error text. The reply-shape log records only HTTP status class, close flag,
+cookie count, normalized `ret`, tokeninfo class, and sorted recognized field
+names; it never includes field values or `chal_msg`. Unparseable headers and
+unsolicited bytes before continuation log only fixed markers. Cross-user answers
+are refused: only the initiating UID or root can answer, cancel, or trust an attempt.
 Per-profile logs are bounded and redacted, but gateway metadata, usernames,
 addresses, and non-secret diagnostics can still be sensitive. Review logs
 before sharing them. Never submit passwords, real gateway details, tokens,

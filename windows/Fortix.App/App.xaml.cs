@@ -93,7 +93,7 @@ public partial class App : Application
             model.Start();
         };
         model.PropertyChanged += OnModelChanged;
-        tray = new TrayController(model, settings, ShowMain, Quit);
+        tray = new TrayController(model, settings, ShowMain, Quit, SwitchToNative);
         tray.ThemeChanged += (_, _) => ApplyTheme();
         model.Start();
         if (!e.Args.Contains(AutostartCommand.BackgroundArgument, StringComparer.OrdinalIgnoreCase) || setup.NeedsSetup)
@@ -192,6 +192,14 @@ public partial class App : Application
         }
         main.Activate();
         ShowPrompt();
+    }
+
+    /// <summary>Opens the management window for a backend confirmation from the tray.</summary>
+    /// <param name="id">The profile identifier.</param>
+    private void SwitchToNative(string id)
+    {
+        ShowMain();
+        main?.SwitchToNative(id);
     }
 
     /// <summary>

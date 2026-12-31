@@ -8,14 +8,15 @@
   <a href="https://github.com/avhn/fortix/releases"><img alt="Release" src="https://img.shields.io/github/v/release/avhn/fortix"></a>
   <a href="https://github.com/avhn/fortix/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/avhn/fortix/ci.yml?branch=main&label=ci"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/avhn/fortix"></a>
-  <a href="#installation"><img alt="Platforms: macOS, Linux, Windows" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-000000"></a>
+  <a href="#installation"><img alt="Platforms: macOS, Linux, Windows, Android" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows%20%7C%20Android-000000"></a>
 </p>
 
 The CLI, macOS menu-bar app, Linux tray, and Windows desktop app share a
-privileged helper with two selectable backends: a native password-only client
-and, on macOS and Linux, optional
-[openfortivpn](https://github.com/adrienverge/openfortivpn) for push or
-code-based second factors.
+privileged helper and a standalone native backend. Native handles passwords,
+FortiToken Mobile push, and typed codes on macOS, Linux, and Windows without
+openfortivpn or pppd. On macOS and Linux,
+[openfortivpn](https://github.com/adrienverge/openfortivpn) remains an optional
+legacy backend.
 
 ```mermaid
 flowchart LR
@@ -36,13 +37,14 @@ flowchart LR
   every other lookup stays on your normal DNS.
 - **Multiple connections at once:** named profiles with individual toggles, and
   several tunnels up together when their addresses and routes do not conflict.
-- Passwords stay with your operating system, not with fortix: saving is
+- On a computer, passwords stay with your operating system, not with fortix: saving is
   optional and goes only to the macOS Keychain, the Linux desktop keyring, or
   Windows Credential Manager, never to fortix files or disk. Without a saved
   password, fortix asks through a hidden terminal or native desktop prompt. See
   [where your password is stored](#where-your-password-is-stored).
-- Native password-only tunnels without openfortivpn or pppd; optional FortiToken
-  push and prompted codes through the openfortivpn backend.
+- Native password, FortiToken Mobile push, and typed-code sign-in without
+  openfortivpn or pppd. Hardware, email, and SMS codes work when the gateway uses
+  the standard login exchange.
 - Owned-resource cleanup and helper recovery.
 - Shareable profile files without usernames or passwords, with partial import,
   merge, and editable route and DNS lists in the app.
@@ -54,25 +56,29 @@ flowchart LR
   and Credential Manager passwords, plus the CLI and a helper service using
   Wintun, IP Helper routes, and NRPT split DNS. See
   [Windows](docs/windows.md).
+- An Android app (experimental) that signs in again by itself after a drop or a
+  change between Wi-Fi and cellular, unless the sign-in used a code or push approval.
+  It runs one connection at a time. See [mobile](docs/mobile.md).
 
 **Status: beta.** fortix has been used daily against real FortiGate gateways on
 macOS and tested end to end on Debian in a container, with two tunnels up at
 once. Windows is tested end to end in CI against a local test gateway. Its
-executables are unsigned, and it supports only the native backend. The
-native backend supports only password gateways, not 2FA; use the
-openfortivpn backend for push or codes. There is no IPsec, SAML/SSO,
-client-certificate authentication, DTLS, or IPv6 tunnel routing. Native PPP
-does not support PAP/CHAP or compression. The schema accepts `totp` and
-`static` MFA modes, but clients currently prompt for their codes; automatic
-seed/static-secret storage is not implemented. With the native backend,
-`preserve_lan` (default true) keeps local networks out of gateway-pushed routes,
+executables are unsigned. Native supports password login, FortiToken Mobile
+push, and typed codes on macOS, Linux, and Windows, without openfortivpn or pppd.
+Hardware, email, and SMS codes work when the gateway uses the standard login
+exchange. HTML/RADIUS form challenges, SAML/SSO, client certificates, DTLS, and
+IPv6 tunnel routing remain unsupported. Native push is sent at most once per
+explicit connect and never auto-reconnects; each attempt submits at most two
+codes. Codes are never saved. `totp` and `static` remain prompt-only: fortix
+does not store seeds, and FortiToken Mobile seeds are not exportable. With the
+native backend, `preserve_lan` (default true) keeps local networks out of gateway-pushed routes,
 and `routes.exclude` leaves listed ranges out of them so two VPNs that push the
 same network can run together; the openfortivpn backend applies neither.
 
 ## Where your password is stored
 
-fortix never stores your VPN password itself: not in the app, not in profile
-files, and not on disk. When you choose to save it, it goes into your operating
+On a computer, fortix never stores your VPN password itself: not in the app,
+not in profile files, and not on disk. When you choose to save it, it goes into your operating
 system's own credential store, under your user account:
 
 | Platform | Stored in |
@@ -81,10 +87,13 @@ system's own credential store, under your user account:
 | Debian/Ubuntu | Desktop keyring through the Secret Service (GNOME Keyring or KWallet) |
 | Windows | Credential Manager (**Windows Credentials**) |
 
-Saving is optional and happens only after a successful connection. If you do
-not save it, or the keyring is unavailable, fortix asks for the password each
-time. Profiles and exported profile files carry no passwords, and **Forget
-password** in the app or `fortix password clear <id>` removes the saved entry.
+Saving is optional and happens only after a successful connection. If you do not
+save it, or the keyring is unavailable, fortix asks for the password each time.
+The Android app keeps it encrypted in its private storage instead, with a key in
+the Android Keystore. It saves the password when you save the profile or answer the
+prompt with **Save password** on, and forgets it when the gateway rejects it. Profiles
+and exported profile files carry no passwords, and **Forget password** in an app or
+`fortix password clear <id>` removes the saved entry.
 
 ## Installation
 
@@ -94,9 +103,11 @@ password** in the app or `fortix password clear <id>` removes the saved entry.
 | macOS on Intel | Homebrew formula (CLI) | CLI archive |
 | Debian/Ubuntu amd64 or arm64 | apt repository | `.deb` download, Homebrew formula |
 | Windows 10 22H2 or 11, x64 | Release ZIP | None yet |
+| Android 8.0 or later (experimental) | Release APK | None yet |
 
-Every channel installs the same binaries. Review the source before granting
-root access: the helper runs as root (LocalSystem on Windows).
+Every desktop channel installs the same binaries. Review the source before
+granting root access: the helper runs as root (LocalSystem on Windows). The
+Android app needs no root and has no helper.
 
 ### Homebrew
 
@@ -151,7 +162,7 @@ disconnect first.
 The repository at <https://avhn.github.io/fortix/apt> is signed by a dedicated
 key with fingerprint `7F1D1CA8B09790EAC0FA70DA1A52C72D8C1F6F06`. This adds the
 key scoped to that repository only, after checking the fingerprint, and
-installs fortix without the optional 2FA programs:
+installs fortix; native MFA needs neither optional legacy package:
 
 ```sh
 sudo apt-get update && sudo apt-get install --yes ca-certificates curl gnupg
@@ -171,9 +182,9 @@ sudo usermod -aG fortix "$(id -un)"
 ```
 
 Log out and back in so the group membership applies. `apt-get upgrade` keeps
-fortix current. Drop `--no-install-recommends` to also pull in `openfortivpn`
-and `ppp` for second-factor gateways. Never work around a signature failure
-with `trusted=yes` or `--allow-unauthenticated`.
+fortix current. The package only suggests `openfortivpn` and `ppp` for the
+optional legacy backend; native MFA needs neither. Never work around a signature
+failure with `trusted=yes` or `--allow-unauthenticated`.
 
 The package depends on `iproute2` and needs a systemd host with `/dev/net/tun`.
 It starts `fortix-helper.service` but does not enroll desktop users itself.
@@ -214,10 +225,18 @@ the extracted folder:
 Sign out and back in for the `fortix` group membership, then start
 `FortixApp.exe` or use `fortix.exe`. As an open source project without a paid
 code-signing certificate, the executables are unsigned, so SmartScreen warns on
-first launch; choose **More info > Run anyway** after verifying the checksum. Windows supports only native password-only
-profiles; openfortivpn, MFA profiles, and FortiClient import are unavailable.
+first launch; choose **More info > Run anyway** after verifying the checksum.
+Windows supports native MFA; openfortivpn and FortiClient import are unavailable.
 Uninstall with `fortix-helper.exe uninstall` (add `--purge` to remove profiles).
 [Windows](docs/windows.md) covers verification, security, DNS, and recovery.
+
+### Android
+
+Download `fortix_VERSION_android.apk` from the
+[latest release](https://github.com/avhn/fortix/releases/latest), verify its
+checksum, and open it on the phone; Android asks once to allow installs from that
+source. Add a profile, or import a file exported from a desktop app. See
+[mobile](docs/mobile.md) for always-on VPN, split DNS, and limits.
 
 ### From source
 
@@ -253,17 +272,15 @@ provided; Intel users can use the CLI archive instead.
 5. If socket access is refused after enrollment, log out and back in to refresh
    group membership, then reopen the app. Create or import a profile and connect.
 
-Password-only profiles need no additional VPN executable. For push or codes,
-install openfortivpn separately, then choose **Add 2FA support...** in the app
-and select that binary. This explicit operation requires its own administrator
-prompt and copies the optional backend without restarting the helper. Select
-`openfortivpn`, or **Automatic** with a non-`none` MFA mode, in the profile editor.
-The app does not bundle openfortivpn, and adding it does not enable native 2FA.
+Native profiles, including MFA profiles, need no additional VPN executable.
+On macOS and Linux, openfortivpn remains available as an optional legacy backend.
+The macOS app's **Add openfortivpn...** action installs that backend separately;
+it is not required for native push or code sign-in.
 
-### Second-factor support (openfortivpn)
+### Legacy openfortivpn backend
 
-Native profiles need no other VPN program. For push or code-based 2FA on
-macOS, install openfortivpn and hand a root-owned copy to the helper:
+Only profiles that explicitly select `openfortivpn` use it. On macOS, hand the
+helper a root-owned copy:
 
 ```sh
 brew install openfortivpn
@@ -274,8 +291,7 @@ sudo /usr/local/libexec/fortix/fortix-helper install --add-openfortivpn \
 The installer copies openfortivpn and its non-system libraries to
 `/Library/Application Support/fortix/libexec` and signs the copies ad hoc, so
 the root helper never runs a user-writable binary. On Debian, install the
-`openfortivpn` and `ppp` packages. Then select `openfortivpn`, or leave the
-backend unset with a non-`none` MFA mode, in the profile.
+`openfortivpn` and `ppp` packages. Windows has no legacy backend.
 
 ### Linux tray
 
@@ -323,16 +339,27 @@ See [profiles](docs/profiles.md) for the complete schema and routing policy.
 
 | Profile setting | Selected backend |
 | --- | --- |
-| Omitted `backend`, `mfa.mode: none` (also the MFA default) | `native` |
-| Omitted `backend`, any other supported MFA mode | `openfortivpn` |
-| Explicit `native` | Valid only with `mfa.mode: none` |
+| Omitted `backend`, any MFA mode | `native` |
+| Explicit `native` | Native backend |
 | Explicit `openfortivpn` | Kept, including for password-only profiles |
 
 Schema version remains `1`. Existing stored explicit choices are not migrated;
-FortiClient imports omit the backend so MFA selection can determine it. There
-is no silent backend fallback if an executable is missing or authentication
-fails. An unexpected second-factor challenge on native fails with a message to
-use openfortivpn. Disconnect, edit the inactive profile, and reconnect explicitly.
+FortiClient imports omit the backend and therefore select native. There is no
+silent backend fallback if an executable is missing or authentication fails.
+
+### Upgrading to 1.1.0
+
+Profiles previously saved with `backend: "openfortivpn"` remain unchanged. Use
+**Switch to native** in the macOS or Windows app, or export, edit, and merge with
+the CLI:
+
+```sh
+fortix profile export ID -o profile.json
+# Set "backend": "native" in profile.json
+fortix profile import profile.json --merge ID
+```
+
+Version 1.0 clients reject shared native profiles that use MFA.
 
 ## Sharing profiles
 
@@ -400,8 +427,11 @@ never saved; use `fortix trust <id>` after confirming the fingerprint with your
 administrator.
 
 Use `--help` for command-specific flags. `--yes` skips the confirmation prompt;
-it does not bypass the helper's captured-digest check. Passwords are saved only
-after successful connection when `--save` or `remember_passwords` is enabled.
+it does not bypass the helper's captured-digest check. If `fortix up` joins
+another client's attempt and it needs certificate confirmation, the command
+reports `fortix trust <id>` instead of waiting for that client's decision.
+Passwords are saved only after successful connection when `--save` or
+`remember_passwords` is enabled.
 To retry an incorrect cached password in the CLI, first run
 `fortix password clear <id>`. After a failed attempt using a saved password,
 the tray bypasses that password and prompts on the next attempt. A successful

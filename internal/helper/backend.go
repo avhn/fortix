@@ -3,6 +3,7 @@ package helper
 import (
 	"context"
 	"errors"
+	"io"
 	"net/netip"
 
 	"github.com/avhn/fortix/internal/backend"
@@ -58,7 +59,7 @@ func (a *supervisor) start() error {
 		a.log = log
 		a.nativeDiagnostic(log, a.state.Attempt, "connecting to gateway")
 		if err := a.checkNetworkUp(); err != nil {
-			a.nativeDiagnostic(log, a.state.Attempt, "terminal error: "+err.Error())
+			a.nativeDiagnostic(log, a.state.Attempt, "terminal error: network preflight failed")
 			return err
 		}
 		if err := writeJournalAt(a.server.stateDir, a.journal); err != nil {
@@ -67,16 +68,17 @@ func (a *supervisor) start() error {
 	}
 	generation := a.state.Attempt
 	registrations := make(chan controlInput)
-	attempt := backend.Attempt{Profile: a.id, Generation: generation, Config: backend.Config{Profile: *a.profile}}
-	attempt.Hooks.RegisterLink = func(ctx context.Context, link backend.LinkIdentity) error {
-		input := controlInput{op: "register_link", attempt: generation, link: link, ctx: ctx}
+	attempt := backend.Attempt{Profile: a.id, Generation: generation, Config: backend.Config{Profile: *a.profile, Human: a.state.Deadlines.Human, PushPermit: a.state.PushPermit}}
+	control := func(ctx context.Context, input controlInput) error {
+		input.attempt = generation
+		input.ctx = ctx
 		// Native setup reaches this callback after Start returns its owned tunnel.
 		input.reply = make(chan controlReply, 1)
 		select {
 		case registrations <- input:
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-a.done:
+		case <-a.stopped:
 			return errors.New("supervisor stopped")
 		}
 		select {
@@ -84,10 +86,14 @@ func (a *supervisor) start() error {
 			return reply.err
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-a.done:
+		case <-a.stopped:
 			return errors.New("supervisor stopped")
 		}
 	}
+	attempt.Hooks.RegisterLink = func(ctx context.Context, link backend.LinkIdentity) error {
+		return control(ctx, controlInput{op: "register_link", link: link})
+	}
+	attempt.Hooks.StartPush = func(ctx context.Context) error { return control(ctx, controlInput{op: "start_push"}) }
 	tunnel, err := implementation.Start(context.Background(), attempt)
 	if err != nil {
 		return err
@@ -97,100 +103,160 @@ func (a *supervisor) start() error {
 	a.children.Add(1)
 	go func() {
 		defer a.children.Done()
-		var outcome backend.Outcome
-		forward := func(observation backend.Event) {
-			if terminal, ok := observation.(backend.Outcome); ok && nativeAttempt {
-				outcome = terminal
-				return
-			}
-			if challenge, ok := observation.(backend.CredentialRequested); ok && challenge.Request.Kind == backend.Password {
-				a.obtainPassword(tunnel, generation, challenge.Request)
-				return
-			}
-			a.send(session.Event{Profile: a.id, Attempt: generation, Kind: session.Output, Observation: observation, Jitter: 0.5})
-		}
-		observations := tunnel.Events()
-		for observations != nil {
-			select {
-			case observation, ok := <-observations:
-				if !ok {
-					observations = nil
-					continue
-				}
-				forward(observation)
-			case input := <-registrations:
-				// All previously emitted milestones must precede durable registration.
-			drain:
-				for {
-					select {
-					case observation, ok := <-observations:
-						if !ok {
-							observations = nil
-							break drain
-						}
-						forward(observation)
-					default:
-						break drain
-					}
-				}
-				reply := a.call(input)
-				if reply.code != "" {
-					reply.err = errors.New("native registration refused during shutdown")
-				}
-				input.reply <- reply
-			}
-		}
-		err := tunnel.Wait()
-		if nativeAttempt {
-			if err != nil {
-				a.nativeDiagnostic(log, generation, "terminal error: "+err.Error())
-			}
-			a.send(session.Event{Profile: a.id, Attempt: generation, Kind: session.Output, Observation: nativeOutcome(outcome, err), Jitter: 0.5})
-		}
+		a.bridge(tunnel, generation, nativeAttempt, log, registrations)
 	}()
 	return nil
 }
 
-// obtainPassword reuses the authenticated challenge broker without pinentry.
-// The reducer owns the human deadline and cancel reply; answers are never logged.
-func (a *supervisor) obtainPassword(tunnel backend.Tunnel, generation uint64, request backend.Request) {
-	pending := &pendingPIN{request: request, reply: make(chan pinReply, 1)}
-	reply := a.call(controlInput{op: "ask", attempt: generation, ask: pending})
-	if reply.code != "" {
-		_ = tunnel.Stop(context.Background())
-		return
-	}
-	select {
-	case answer := <-pending.reply:
-		if answer.Cancel {
-			_ = tunnel.Stop(context.Background())
+// bridge orders native observations, broker answers and synchronous acknowledgements.
+// Only this goroutine consumes the worker stream. It withdraws routes before Wait.
+func (a *supervisor) bridge(tunnel backend.Tunnel, generation uint64, nativeAttempt bool, log *rotatingLog, controls <-chan controlInput) {
+	var pending *pendingPIN
+	var replies <-chan pinReply
+	var outcome backend.Outcome
+	finished := false
+	withdraw := func() {
+		if pending == nil {
 			return
 		}
-		secret := []byte(answer.Secret)
-		answer.Secret = ""
-		err := tunnel.Answer(context.Background(), request, secret)
-		clear(secret)
-		if err != nil {
-			_ = tunnel.Stop(context.Background())
-		}
-	case <-a.stopped:
-		_ = tunnel.Stop(context.Background())
+		a.call(controlInput{op: "withdraw", attempt: generation, ask: pending})
+		pending.discardReply()
+		pending, replies = nil, nil
 	}
+	forward := func(obs backend.Event) {
+		if nativeAttempt {
+			if finished {
+				return
+			}
+			if terminal, ok := obs.(backend.Outcome); ok {
+				finished, outcome = true, terminal
+				withdraw()
+				return
+			}
+			if pending != nil {
+				// Only terminal observations may interrupt a live request.
+				withdraw()
+				_ = tunnel.Stop(context.Background())
+				return
+			}
+			if v, ok := obs.(backend.CredentialRequested); ok {
+				pending = &pendingPIN{request: v.Request, reply: make(chan pinReply, 1)}
+				replies = pending.reply
+				if r := a.call(controlInput{op: "ask", attempt: generation, ask: pending}); r.code != "" {
+					withdraw()
+					_ = tunnel.Stop(context.Background())
+				}
+				return
+			}
+		}
+		a.send(session.Event{Profile: a.id, Attempt: generation, Kind: session.Output, Observation: obs, Jitter: 0.5})
+	}
+	observations := tunnel.Events()
+	drain := func() {
+		for {
+			select {
+			case obs, ok := <-observations:
+				if !ok {
+					observations = nil
+					return
+				}
+				forward(obs)
+			default:
+				return
+			}
+		}
+	}
+	stopped := a.stopped
+	for observations != nil {
+		select {
+		case obs, ok := <-observations:
+			if !ok {
+				observations = nil
+			} else {
+				forward(obs)
+			}
+		case answer := <-replies:
+			// A closed worker or an already queued outcome invalidates this answer first.
+			answered := pending
+			drain()
+			if observations == nil || pending != answered {
+				clear(answer.Secret)
+				continue
+			}
+			r := answered.request
+			pending, replies = nil, nil
+			if answer.Cancel || tunnel.Answer(context.Background(), r, answer.Secret) != nil {
+				_ = tunnel.Stop(context.Background())
+			}
+			clear(answer.Secret)
+		case <-stopped:
+			stopped = nil
+			_ = tunnel.Stop(context.Background())
+		case input := <-controls:
+			drain()
+			reply := controlReply{}
+			if observations == nil || finished || pending != nil {
+				reply.err = errors.New("native operation is no longer active")
+			} else {
+				reply = a.call(input)
+				if reply.code != "" {
+					reply.err = errors.New("native operation refused during shutdown")
+				}
+			}
+			input.reply <- reply
+		}
+	}
+	withdraw()
+	err := tunnel.Wait()
+	if nativeAttempt {
+		outcome = nativeOutcome(outcome, err)
+		if shape := native.LoginShape(err); shape != "" {
+			a.nativeDiagnostic(log, generation, shape)
+		}
+		if err != nil {
+			detail := outcome.Detail
+			if detail == "" {
+				detail = "native backend stopped"
+			}
+			if errors.Is(err, io.EOF) {
+				detail = "gateway EOF"
+			}
+			a.nativeDiagnostic(log, generation, "terminal error: "+detail)
+		}
+		a.send(session.Event{Profile: a.id, Attempt: generation, Kind: session.Output, Observation: outcome, Jitter: 0.5})
+	}
+}
+
+// drainEvents applies earlier queued observations before acknowledging a synchronous control.
+func (a *supervisor) drainEvents() {
+	for {
+		select {
+		case event := <-a.events:
+			a.reduce(event)
+		default:
+			return
+		}
+	}
+}
+
+// startPush consumes current actor authority before the worker may write a notification.
+func (a *supervisor) startPush(input controlInput) error {
+	a.drainEvents()
+	if input.ctx.Err() != nil {
+		return input.ctx.Err()
+	}
+	if input.attempt != a.state.Attempt || !a.state.PushPermit || a.state.Phase != session.Authenticating || a.state.Backend != "native" || a.state.MFAMode != "push" || !a.state.Wanted {
+		return native.ErrNewConnect
+	}
+	a.reduce(a.event(session.StartPush))
+	return nil
 }
 
 // registerLink serializes ownership registration with actor state and journal writes.
 // Stale generations and stopping attempts cannot acquire or configure a new link.
 func (a *supervisor) registerLink(input controlInput) error {
 	// The bridge queued every setup milestone before requesting this barrier.
-drain:
-	for {
-		select {
-		case event := <-a.events:
-			a.reduce(event)
-		default:
-			break drain
-		}
-	}
+	a.drainEvents()
 	if input.attempt != a.state.Attempt || a.state.Phase != session.Negotiating {
 		return errors.New("native registration is no longer active")
 	}

@@ -88,7 +88,7 @@ var (
 func ValidID(id string) bool { return idPattern.MatchString(id) }
 
 // ApplyDefaults fills omitted backend, port, MFA, routing, and DNS settings in place.
-// Password-only profiles resolve to native; second-factor modes resolve to openfortivpn.
+// Omitted backends resolve to native for every MFA mode.
 // It preserves explicit backend choices, false, and TOTP values and never fails.
 func (p *Profile) ApplyDefaults() {
 	if p == nil {
@@ -101,10 +101,7 @@ func (p *Profile) ApplyDefaults() {
 		p.MFA.Mode = "none"
 	}
 	if p.Backend == "" {
-		p.Backend = "openfortivpn"
-		if p.MFA.Mode == "none" {
-			p.Backend = "native"
-		}
+		p.Backend = "native"
 	}
 	if p.MFA.Mode == "totp" {
 		if p.MFA.Digits == nil {
@@ -151,9 +148,6 @@ func (p *Profile) Validate() error {
 	if p.Backend != "" && p.Backend != "native" && p.Backend != "openfortivpn" {
 		add("backend", "must be native or openfortivpn")
 	}
-	if p.Backend == "native" && p.MFA.Mode != "none" {
-		add("backend", "native requires mfa.mode none; use openfortivpn for second factors")
-	}
 	if addr, err := netip.ParseAddr(p.Gateway.Host); err != nil || addr.Zone() != "" {
 		if !validDNSName(p.Gateway.Host) {
 			add("gateway.host", "must be a DNS hostname or an unscoped IP literal")
@@ -165,7 +159,7 @@ func (p *Profile) Validate() error {
 	if utf8.RuneCountInString(p.Realm) > 64 || !realmPattern.MatchString(p.Realm) {
 		add("realm", "must be at most 64 characters from A-Z, a-z, 0-9, dot, underscore, or hyphen")
 	}
-	if !validText(p.Username, 1, 256) || strings.TrimSpace(p.Username) != p.Username {
+	if !ValidUsername(p.Username) {
 		add("username", "must be 1..256 characters without controls or whitespace at ends")
 	}
 	if p.TrustedCert != "" {
@@ -300,6 +294,11 @@ func (p *Profile) validateDNS(add func(string, string)) {
 		}
 		seen[domain] = true
 	}
+}
+
+// ValidUsername reports whether a username has 1..256 Unicode characters without controls or surrounding whitespace.
+func ValidUsername(username string) bool {
+	return validText(username, 1, 256) && strings.TrimSpace(username) == username
 }
 
 // validText accepts valid UTF-8 with min..max Unicode characters and no control runes.

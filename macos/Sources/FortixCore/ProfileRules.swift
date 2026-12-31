@@ -35,9 +35,6 @@ public enum ProfileRules {
     if let backend = profile.backend, !["", "native", "openfortivpn"].contains(backend) {
       add("backend", "must be native or openfortivpn")
     }
-    if profile.backend == "native" && profile.mfa.mode != "none" {
-      add("backend", "native requires mfa.mode none; use openfortivpn for second factors")
-    }
     if !validIPLiteral(profile.gateway.host) && !validDNSName(profile.gateway.host) {
       add("gateway.host", "must be a DNS hostname or an unscoped IP literal")
     }

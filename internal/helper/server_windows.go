@@ -514,9 +514,6 @@ func (s *Server) dispatchWindows(c *connection, r protocol.Request) protocol.Res
 		if err != nil {
 			return storedFailure(r.ID, err)
 		}
-		if p.MFA.Mode != "none" {
-			return failure(r.ID, protocol.Invalid, "MFA profiles are not available on Windows")
-		}
 		if p.Backend != "native" {
 			return failure(r.ID, protocol.Invalid, openfortivpnUnavailable)
 		}

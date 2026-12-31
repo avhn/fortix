@@ -43,14 +43,34 @@ final class ModelTests: XCTestCase {
     }
   }
 
-  /// TestInvalidProfiles rejects unsafe identifiers, invalid backend/MFA combinations, and secret fields.
+  /// TestNativeBackendModes checks defaulted and explicit backends for every MFA mode.
+  func testNativeBackendModes() throws {
+    for mode in ["none", "push", "prompt", "totp", "static"] {
+      for backend in [nil, "", "native", "openfortivpn"] as [String?] {
+        let profile = VPNProfile(
+          id: "work", name: "Work", gateway: .init(host: "vpn.example.com"), username: "user",
+          backend: backend, mfa: .init(mode: mode))
+        XCTAssertEqual(profile.resolvedBackend, backend == "openfortivpn" ? "openfortivpn" : "native")
+        XCTAssertEqual(profile.backend, backend)
+        let resolved = SharedProfiles.applyingDefaults(profile)
+        XCTAssertEqual(resolved.backend, profile.resolvedBackend)
+        XCTAssertNoThrow(try profile.validate())
+        XCTAssertTrue(ProfileRules.problems(resolved).isEmpty)
+        if mode == "totp" {
+          XCTAssertEqual(resolved.mfa, .init(mode: "totp", digits: 6, period: 30, algorithm: "SHA1"))
+        }
+      }
+    }
+  }
+
+  /// TestInvalidProfiles rejects unsafe identifiers, unknown backends, and secret fields.
   func testInvalidProfiles() throws {
     var profile = VPNProfile(
       id: "work", name: "Work", gateway: .init(host: "vpn.example.com"), username: "user")
     profile.id = "../work"
     XCTAssertThrowsError(try profile.validate())
     profile.id = "work"
-    profile.backend = "native"
+    profile.backend = "other"
     profile.mfa = .init(mode: "push")
     XCTAssertThrowsError(try profile.validate())
     profile.backend = "openfortivpn"

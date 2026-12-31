@@ -280,8 +280,8 @@ struct ProfileEditor: View {
           }
           Picker("Backend", selection: backend) {
             Text("Automatic").tag("automatic")
-            Text("Native (password only)").tag("native")
-            Text("openfortivpn (2FA support)").tag("openfortivpn")
+            Text("Native").tag("native")
+            Text("openfortivpn").tag("openfortivpn")
           }
           Picker("Second factor", selection: $draft.profile.mfa.mode) {
             Text("None").tag("none")
@@ -299,10 +299,6 @@ struct ProfileEditor: View {
               Text("SHA256").tag("SHA256")
               Text("SHA512").tag("SHA512")
             }
-          }
-          if draft.profile.resolvedBackend == "native" && draft.profile.mfa.mode != "none" {
-            Text("Native does not support a second factor. Select Automatic or openfortivpn.")
-              .foregroundStyle(.secondary)
           }
         }
         Section("Routes") {

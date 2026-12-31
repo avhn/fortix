@@ -51,13 +51,24 @@ func negotiatedPrefixes(p *profile.Profile, effect session.Effect) ([]netip.Pref
 // range is dropped and a broader one is split around it. Default halves are left
 // alone: the other VPN's narrower route already wins over them.
 func excludeRoutes(prefixes []netip.Prefix, exclude []string) ([]netip.Prefix, error) {
+	return carveExclusions(prefixes, exclude, false)
+}
+
+// ExcludeDefaults applies validated exclusions to the default halves after TunnelRoutes.
+// Mobile has no competing VPN whose narrower routes would take precedence.
+func ExcludeDefaults(prefixes []netip.Prefix, exclude []string) ([]netip.Prefix, error) {
+	return carveExclusions(prefixes, exclude, true)
+}
+
+// carveExclusions handles either the default halves or the more specific routes.
+func carveExclusions(prefixes []netip.Prefix, exclude []string, defaults bool) ([]netip.Prefix, error) {
 	if len(exclude) == 0 {
 		return prefixes, nil
 	}
 	result := make([]netip.Prefix, 0, len(prefixes))
 	for _, prefix := range prefixes {
 		parts := []netip.Prefix{prefix}
-		if prefix.Bits() > 1 {
+		if (prefix.Bits() <= 1) == defaults {
 			for _, text := range exclude {
 				excluded := netip.MustParsePrefix(text)
 				next := make([]netip.Prefix, 0, len(parts)+1)
@@ -68,7 +79,8 @@ func excludeRoutes(prefixes []netip.Prefix, exclude []string) ([]netip.Prefix, e
 			}
 		}
 		result = append(result, parts...)
-		if len(result) > maxCarvedRoutes {
+		// Only the user's own bounded list splits the halves, never gateway input.
+		if !defaults && len(result) > maxCarvedRoutes {
 			return nil, errors.New("too many routes after applying excluded ranges")
 		}
 	}
@@ -106,12 +118,38 @@ const maxCarvedRoutes = 1024
 // connected LAN route is already more specific. Tunnel interfaces are not carved:
 // a clash with another VPN stays a conflict.
 func carveLocalNetworks(prefixes []netip.Prefix, subnets []InterfaceSubnet) ([]netip.Prefix, error) {
+	physical := make([]InterfaceSubnet, 0, len(subnets))
+	for _, subnet := range subnets {
+		if physicalInterface(subnet.Interface) {
+			physical = append(physical, subnet)
+		}
+	}
+	return carveSubnets(prefixes, physical)
+}
+
+// TunnelRoutes selects the destinations a client with OS-owned interfaces must request.
+// pushed holds the gateway's prefixes and local the networks of the active physical link,
+// which the caller has already classified. It applies the same route mode, exclusion and
+// preserve_lan policy as the helper, returns typed conflicts, and never changes the host.
+func TunnelRoutes(p *profile.Profile, pushed []netip.Prefix, local []InterfaceSubnet) ([]netip.Prefix, error) {
+	prefixes, err := negotiatedPrefixes(p, session.Effect{PushedPrefixes: pushed})
+	if err != nil {
+		return nil, err
+	}
+	if p.Routes.Mode == "custom" || !preserveLAN(p) {
+		return prefixes, nil
+	}
+	return carveSubnets(prefixes, local)
+}
+
+// carveSubnets applies the carving rules above to already selected local networks.
+func carveSubnets(prefixes []netip.Prefix, subnets []InterfaceSubnet) ([]netip.Prefix, error) {
 	result := make([]netip.Prefix, 0, len(prefixes))
 	for _, prefix := range prefixes {
 		parts := []netip.Prefix{prefix}
 		if prefix.Bits() > 1 {
 			for _, subnet := range subnets {
-				if !physicalInterface(subnet.Interface) || !subnet.Prefix.IsValid() || !subnet.Prefix.Addr().Is4() {
+				if !subnet.Prefix.IsValid() || !subnet.Prefix.Addr().Is4() {
 					continue
 				}
 				local := subnet.Prefix.Masked()

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -111,16 +112,24 @@ func simulatePPP(conn net.Conn, reader io.Reader) {
 // Login, cookie validation, XML policy and PPP follow the existing helper assembly fixture.
 func fakeGateway(t *testing.T) (*httptest.Server, string) {
 	t.Helper()
+	return fakeGatewayWithLogin(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.ParseForm() != nil || r.Form.Get("username") != "fixture-user" || r.Form.Get("credential") != "fixture-password" {
+			_, _ = io.WriteString(w, "ret=0")
+			return
+		}
+		w.Header().Set("Set-Cookie", "SVPNCOOKIE=test-token")
+		_, _ = io.WriteString(w, "ret=1")
+	})
+}
+
+// fakeGatewayWithLogin shares the cookie and tunnel paths between all sign-in fixtures.
+func fakeGatewayWithLogin(t *testing.T, login http.HandlerFunc) (*httptest.Server, string) {
+	t.Helper()
 	var mu sync.Mutex
 	connections := make(map[net.Conn]bool)
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/remote/logincheck" {
-			if r.ParseForm() != nil || r.Form.Get("username") != "fixture-user" || r.Form.Get("credential") != "fixture-password" {
-				_, _ = io.WriteString(w, "ret=0")
-				return
-			}
-			w.Header().Set("Set-Cookie", "SVPNCOOKIE=test-token")
-			_, _ = io.WriteString(w, "ret=1")
+			login(w, r)
 			return
 		}
 		if r.Header.Get("Cookie") != "SVPNCOOKIE=test-token" {
@@ -160,6 +169,41 @@ func fakeGateway(t *testing.T) (*httptest.Server, string) {
 	})
 	digest := sha256.Sum256(server.Certificate().Raw)
 	return server, hex.EncodeToString(digest[:])
+}
+
+// installedMFACode is the synthetic second factor shared by the pipe client and the gateway.
+const installedMFACode = "fixture-second-factor"
+
+// fakeMFAGateway requires one password, one denied push and one correct fallback code in order.
+// loginCount exposes the total so the caller can check that no request was replayed.
+func fakeMFAGateway(t *testing.T) (server *httptest.Server, fingerprint string, loginCount func() uint32) {
+	t.Helper()
+	const (
+		pushID = "fixture-push-request"
+		codeID = "fixture-code-request"
+		magic  = "fixture-code-magic"
+	)
+	var posts atomic.Uint32
+	server, fingerprint = fakeGatewayWithLogin(t, func(w http.ResponseWriter, r *http.Request) {
+		step := posts.Add(1)
+		if r.Method == http.MethodPost && r.ParseForm() == nil && r.PostForm.Get("username") == "fixture-user" {
+			f := r.PostForm
+			switch {
+			case step == 1 && f.Get("credential") == "fixture-password" && !f.Has("ftmpush") && !f.Has("code"):
+				_, _ = io.WriteString(w, "ret=2,tokeninfo=ftm_push,reqid="+pushID)
+				return
+			case step == 2 && f.Get("reqid") == pushID && f.Get("ftmpush") == "1" && !f.Has("credential") && !f.Has("code"):
+				_, _ = io.WriteString(w, "ret=0,tokeninfo=,reqid="+codeID+",magic="+magic)
+				return
+			case step == 3 && f.Get("reqid") == codeID && f.Get("magic") == magic && f.Get("code") == installedMFACode && f.Has("code2") && !f.Has("credential") && !f.Has("ftmpush"):
+				w.Header().Set("Set-Cookie", "SVPNCOOKIE=test-token")
+				return
+			}
+		}
+		t.Errorf("unexpected login request at step %d", step)
+		http.Error(w, "unexpected login request", http.StatusBadRequest)
+	})
+	return server, fingerprint, posts.Load
 }
 
 // framedPeer translates native SSL frames into the production PPP transport contract.

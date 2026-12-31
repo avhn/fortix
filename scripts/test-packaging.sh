@@ -30,21 +30,22 @@ expect_failure() {
     fi
 }
 
-# asset_set creates all nine payloads, including the canonical Windows preview ZIP.
+# asset_set creates all ten payloads, including the Windows ZIP and Android APK.
 asset_set() {
     local directory="${1}" name
     mkdir -p "${directory}"
     for name in fortix_0.2.0_darwin_amd64.tar.gz fortix_0.2.0_darwin_arm64.tar.gz \
         fortix_0.2.0_linux_amd64.tar.gz fortix_0.2.0_linux_arm64.tar.gz \
         fortix_0.2.0_linux_amd64.deb fortix_0.2.0_linux_arm64.deb \
-        fortix_0.2.0_darwin_arm64.app.zip fortix_0.2.0_darwin_arm64.dmg fortix_0.2.0_windows_amd64.zip; do
+        fortix_0.2.0_darwin_arm64.app.zip fortix_0.2.0_darwin_arm64.dmg \
+        fortix_0.2.0_windows_amd64.zip fortix_0.2.0_android.apk; do
         printf '%s\n' "${name}" >"${directory}/${name}"
     done
 }
 
 asset_set "${STAGING}/complete assets"
 "${REPO_ROOT}/scripts/release-checksums.sh" "${STAGING}/complete assets"
-[[ "$(wc -l <"${STAGING}/complete assets/checksums.txt" | tr -d ' ')" -eq 9 ]]
+[[ "$(wc -l <"${STAGING}/complete assets/checksums.txt" | tr -d ' ')" -eq 10 ]]
 LC_ALL=C sort -k 2 "${STAGING}/complete assets/checksums.txt" >"${STAGING}/sorted"
 cmp "${STAGING}/sorted" "${STAGING}/complete assets/checksums.txt"
 (
@@ -99,7 +100,7 @@ if [[ "$(uname -s)" == Darwin ]]; then
         [[ "$(cat "${STAGING}/existing.app")" == retained ]]
     fi
 fi
-# A published manifest must describe the exact tag, not merely nine valid payloads.
+# A published manifest must describe the exact tag, not merely ten valid payloads.
 "${REPO_ROOT}/scripts/verify-release-assets.sh" v0.2.0 "${STAGING}/complete assets"
 expect_failure 'missing or invalid release asset' "${REPO_ROOT}/scripts/verify-release-assets.sh" v0.2.1 "${STAGING}/complete assets"
 printf '%s\n' changed >>"${STAGING}/complete assets/fortix_0.2.0_linux_amd64.deb"
@@ -107,8 +108,8 @@ expect_failure 'release checksums do not match' "${REPO_ROOT}/scripts/verify-rel
 asset_set "${STAGING}/complete assets"
 "${REPO_ROOT}/scripts/verify-release-assets.sh" v0.2.0 "${STAGING}/complete assets"
 
-# The Windows payload adds exactly one manifest line and cannot change Unix channel outputs.
-[[ "$(find "${STAGING}/complete assets" -type f | wc -l | tr -d ' ')" -eq 10 ]]
+# Windows and Android each add one manifest line without changing Unix channel outputs.
+[[ "$(find "${STAGING}/complete assets" -type f | wc -l | tr -d ' ')" -eq 11 ]]
 cp -R "${STAGING}/complete assets" "${STAGING}/missing-windows"
 rm "${STAGING}/missing-windows/fortix_0.2.0_windows_amd64.zip"
 expect_failure 'incomplete release artifact set' "${REPO_ROOT}/scripts/verify-release-assets.sh" v0.2.0 "${STAGING}/missing-windows"
@@ -120,7 +121,29 @@ expect_failure 'unexpected asset' "${REPO_ROOT}/scripts/release-checksums.sh" "$
 asset_set "${STAGING}/wrong-windows-version"
 mv "${STAGING}/wrong-windows-version/fortix_0.2.0_windows_amd64.zip" "${STAGING}/wrong-windows-version/fortix_0.2.1_windows_amd64.zip"
 expect_failure 'unexpected Windows asset' "${REPO_ROOT}/scripts/release-checksums.sh" "${STAGING}/wrong-windows-version"
-grep -v '_windows_amd64.zip$' "${STAGING}/complete assets/checksums.txt" >"${STAGING}/unix-checksums"
+cp -R "${STAGING}/complete assets" "${STAGING}/missing-android"
+rm "${STAGING}/missing-android/fortix_0.2.0_android.apk"
+expect_failure 'incomplete release artifact set' "${REPO_ROOT}/scripts/verify-release-assets.sh" v0.2.0 "${STAGING}/missing-android"
+rm "${STAGING}/missing-android/checksums.txt"
+expect_failure 'incomplete release artifact set' "${REPO_ROOT}/scripts/release-checksums.sh" "${STAGING}/missing-android"
+asset_set "${STAGING}/wrong-android-version"
+mv "${STAGING}/wrong-android-version/fortix_0.2.0_android.apk" "${STAGING}/wrong-android-version/fortix_0.2.1_android.apk"
+expect_failure 'unexpected Android asset' "${REPO_ROOT}/scripts/release-checksums.sh" "${STAGING}/wrong-android-version"
+cp "${STAGING}/original-checksums" "${STAGING}/wrong-android-version/checksums.txt"
+expect_failure 'missing or invalid release asset: fortix_0.2.0_android.apk' "${REPO_ROOT}/scripts/verify-release-assets.sh" v0.2.0 "${STAGING}/wrong-android-version"
+rm "${STAGING}/wrong-android-version/checksums.txt"
+asset_set "${STAGING}/wrong-android-version"
+expect_failure 'incomplete release artifact set' "${REPO_ROOT}/scripts/release-checksums.sh" "${STAGING}/wrong-android-version"
+asset_set "${STAGING}/android-bundle"
+mv "${STAGING}/android-bundle/fortix_0.2.0_android.apk" "${STAGING}/android-bundle/fortix_0.2.0_android.aab"
+expect_failure 'unexpected asset' "${REPO_ROOT}/scripts/release-checksums.sh" "${STAGING}/android-bundle"
+expect_failure 'invalid release version' "${REPO_ROOT}/scripts/build-android-app.sh" '<invalid>' "${STAGING}/android"
+expect_failure 'refusing to run dependency code beside signing credentials' env ANDROID_KEYSTORE_FILE=key \
+    "${REPO_ROOT}/scripts/build-android-app.sh" v0.2.0 "${STAGING}/android"
+expect_failure 'ANDROID_KEYSTORE_FILE is required' env -u ANDROID_KEYSTORE_FILE \
+    "${REPO_ROOT}/scripts/sign-android-app.sh" v0.2.0 "${STAGING}" "${STAGING}/android"
+[[ ! -e "${STAGING}/android" ]]
+grep -Ev '_(windows_amd64\.zip|android\.apk)$' "${STAGING}/complete assets/checksums.txt" >"${STAGING}/unix-checksums"
 "${REPO_ROOT}/scripts/render-homebrew.sh" v0.2.0 "${STAGING}/unix-checksums" "${STAGING}/unix tap"
 "${REPO_ROOT}/scripts/render-homebrew.sh" v0.2.0 "${STAGING}/complete assets/checksums.txt" "${STAGING}/rendered tap"
 cmp "${STAGING}/unix tap/Formula/fortix.rb" "${STAGING}/rendered tap/Formula/fortix.rb"
@@ -128,7 +151,9 @@ cmp "${STAGING}/unix tap/Casks/fortix.rb" "${STAGING}/rendered tap/Casks/fortix.
 # Independently hash only Unix payloads to verify their sorted manifest lines are unchanged.
 (
     cd "${STAGING}/missing-windows"
-    for FILE in *; do shasum -a 256 "${FILE}"; done
+    for FILE in *; do
+        [[ "${FILE}" == *_android.apk ]] || shasum -a 256 "${FILE}"
+    done
 ) >"${STAGING}/expected-unix-checksums"
 cmp "${STAGING}/unix-checksums" "${STAGING}/expected-unix-checksums"
 for TARGET in darwin_arm64 darwin_amd64 linux_arm64 linux_amd64; do
@@ -294,7 +319,7 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
     assert b'Wintun 0.14.1' in notices and b'https://www.wintun.net/builds/wintun-0.14.1.zip' in notices
     assert b'.NET runtime (MIT)' in notices and b'https://github.com/dotnet/runtime/blob/main/LICENSE.TXT' in notices
     readme = archive.read(prefix + 'README.txt')
-    for text in [b'Windows (x64)', b'unsigned', b'SmartScreen', b'native password-only backend', b'arm64 is', b'compile-checked only, not a supported target', b'fortix-helper.exe install --user <name>', b'fortix-helper.exe uninstall', b'docs/windows.md']:
+    for text in [b'Windows (x64)', b'unsigned', b'SmartScreen', b'FortiToken push or codes', b'arm64 is', b'compile-checked only, not a', b'supported target', b'fortix-helper.exe install --user <name>', b'fortix-helper.exe uninstall', b'docs/windows.md']:
         assert text in readme
 PY
     SIGNING_OUTPUT="$(env -u WINDOWS_SIGNING_CERT "${REPO_ROOT}/scripts/sign-windows.sh")"

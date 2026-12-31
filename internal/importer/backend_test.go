@@ -30,10 +30,7 @@ func TestImportLeavesBackendOmitted(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := "openfortivpn"
-			if mode == "none" {
-				want = "native"
-			}
+			const want = "native"
 			if resolved.Backend != want {
 				t.Fatalf("%s backend = %s, want %s", mode, resolved.Backend, want)
 			}

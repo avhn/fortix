@@ -14,6 +14,14 @@ struct ProfilePresentation: Equatable {
   var wanted = false
   /// CleanupPending prevents dirty teardown from appearing successful.
   var cleanupPending = false
+
+  /// MenuDetail shows failures and distinct authentication progress without repeating the phase.
+  var menuDetail: String? {
+    guard !detail.isEmpty,
+      ["failed", "backoff"].contains(state) || (state == "authenticating" && detail != state)
+    else { return nil }
+    return detail
+  }
 }
 
 /// PendingPrompt binds a sheet to the precise helper event that requested human input.
@@ -24,6 +32,8 @@ struct PendingPrompt: Identifiable {
   var id: String { "\(event.profile):\(event.attempt):\(event.challengeID ?? event.digest ?? "")" }
   /// IsCertificate selects explicit certificate verification rather than credential entry.
   var isCertificate: Bool { event.type == "cert" }
+  /// ValidationMessage belongs to this challenge ID and disappears when the prompt is replaced.
+  var validationMessage: String? = nil
 }
 
 /// SavedPassword retains an opt-in password only until its matching attempt succeeds or terminates.
@@ -41,6 +51,8 @@ private struct SavedPassword {
 final class AppModel: ObservableObject {
   /// Profiles are authoritative configurations loaded from the helper.
   @Published private(set) var profiles: [VPNProfile] = []
+  /// NativeSwitchProfile is the one stored profile awaiting explicit switch confirmation.
+  @Published private(set) var nativeSwitchProfile: VPNProfile?
   /// States contain public snapshots and ordered state transitions.
   @Published private(set) var states: [String: ProfilePresentation] = [:]
   /// Reachable invalidates stale connection information when the socket closes.
@@ -79,6 +91,8 @@ final class AppModel: ObservableObject {
   enum SaveError: Error, Equatable {
     /// DuplicateID requires an explicit existing-profile edit instead of replacing a new draft's namesake.
     case duplicateID
+    /// NativeSwitchUnavailable prevents switching a profile that is no longer eligible.
+    case nativeSwitchUnavailable
   }
 
   /// Creates an offline model with injectable services; construction never prompts or connects.
@@ -168,6 +182,7 @@ final class AppModel: ObservableObject {
   /// Invalidate removes prompts and retained passwords instead of trusting stale snapshots.
   private func invalidate() {
     reachable = false
+    cancelNativeSwitch()
     prompts.removeAll()
     candidates.removeAll()
     lookingUp.removeAll()
@@ -273,6 +288,9 @@ final class AppModel: ObservableObject {
     if error as? SaveError == .duplicateID {
       return "This profile ID already exists. Edit the existing profile instead."
     }
+    if error as? SaveError == .nativeSwitchUnavailable {
+      return "Only inactive openfortivpn profiles can switch to native."
+    }
     if let failure = error as? HelperFailure { return "\(failure.code): \(failure.message)" }
     if let shared = error as? SharedProfileError { return sharedFailureText(shared) }
     if error as? CoreError == .stopFailed {
@@ -330,6 +348,34 @@ final class AppModel: ObservableObject {
     try await refreshProfiles()
   }
 
+  /// CanSwitchToNative allows only explicit legacy choices on clean, inactive profiles.
+  func canSwitchToNative(_ profile: VPNProfile) -> Bool {
+    let state = states[profile.id] ?? ProfilePresentation()
+    return reachable && profile.backend == "openfortivpn" && !state.cleanupPending
+      && ["disconnected", "failed"].contains(state.state)
+  }
+
+  /// RequestNativeSwitch stages a confirmation without writing any configuration.
+  func requestNativeSwitch(_ profile: VPNProfile) {
+    guard !busy, canSwitchToNative(profile) else { return }
+    nativeSwitchProfile = profile
+  }
+
+  /// CancelNativeSwitch dismisses the confirmation without touching the saved backend.
+  func cancelNativeSwitch() { nativeSwitchProfile = nil }
+
+  /// SwitchToNative is called only on confirmation and changes just the latest stored backend.
+  /// The helper still rejects writes if a connection starts before the profile is saved.
+  func switchToNative(_ id: String) async throws {
+    guard let current = profiles.first(where: { $0.id == id }), canSwitchToNative(current) else {
+      throw SaveError.nativeSwitchUnavailable
+    }
+    var profile = try await store.get(id)
+    guard canSwitchToNative(profile) else { throw SaveError.nativeSwitchUnavailable }
+    profile.backend = "native"
+    try await save(profile, existing: true)
+  }
+
   /// Delete removes an idle configuration after the helper checks active-profile restrictions.
   func delete(_ id: String) async throws {
     try await store.delete(id)
@@ -345,24 +391,36 @@ final class AppModel: ObservableObject {
     candidates.removeValue(forKey: id)
   }
 
-  /// Answer reloads credential identity and rechecks the bound challenge after every suspension.
+  /// Answer binds input to a live challenge and keeps code validation errors on that same prompt.
   /// An opted-in password is persisted only on the matching connected event, never on answer success.
   func answer(_ prompt: PendingPrompt, secret: String, remember: Bool) async throws {
+    let kind = prompt.event.kind
     guard isCurrent(prompt), !prompt.isCertificate, let challenge = prompt.event.challengeID,
-      ["password", "code"].contains(prompt.event.kind ?? ""),
-      !secret.isEmpty
+      kind == "password" || kind == "code", !secret.isEmpty
     else { throw CoreError.invalidMessage }
-    let profile = try await store.get(prompt.event.profile)
-    guard isCurrent(prompt) else { throw CoreError.invalidMessage }
-    if remember && prompt.event.kind == "password" {
-      candidates[profile.id] = SavedPassword(
-        attempt: prompt.event.attempt, key: try CredentialKey(profile: profile), secret: secret)
+    if kind == "password" {
+      let profile = try await store.get(prompt.event.profile)
+      guard isCurrent(prompt) else { throw CoreError.invalidMessage }
+      if remember {
+        candidates[profile.id] = SavedPassword(
+          attempt: prompt.event.attempt, key: try CredentialKey(profile: profile), secret: secret)
+      }
+    } else if let index = prompts.firstIndex(where: { $0.id == prompt.id }),
+      prompts[index].validationMessage != nil
+    {
+      prompts[index].validationMessage = nil
     }
     do {
       _ = try await client.call(HelperRequest(op: "answer", challengeID: challenge, secret: secret))
       prompts.removeAll { $0.id == prompt.id }
+    } catch let failure as HelperFailure where kind == "code" && failure.code == "INVALID" {
+      if isCurrent(prompt), let index = prompts.firstIndex(where: { $0.id == prompt.id }) {
+        prompts[index].validationMessage = failure.message
+      }
     } catch {
-      candidates.removeValue(forKey: profile.id)
+      if kind == "password", candidates[prompt.event.profile]?.attempt == prompt.event.attempt {
+        candidates.removeValue(forKey: prompt.event.profile)
+      }
       throw error
     }
   }

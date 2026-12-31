@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/avhn/fortix/internal/backend"
 	"github.com/avhn/fortix/internal/client"
 	"github.com/avhn/fortix/internal/paths"
 	"github.com/avhn/fortix/internal/profile"
@@ -26,6 +27,7 @@ type fakeConnection struct {
 	events          chan protocol.Event
 	calls           chan protocol.Request
 	fail            string
+	invalidAnswers  int
 	phase           string
 	attempt         uint64
 	snapshotAttempt uint64
@@ -46,6 +48,11 @@ func (f *fakeConnection) Call(_ context.Context, r protocol.Request, out any) er
 	}
 	var data any
 	switch r.Op {
+	case "answer":
+		if f.invalidAnswers > 0 {
+			f.invalidAnswers--
+			return &client.OperationError{Code: protocol.Invalid, Message: "invalid response"}
+		}
 	case "profile.list":
 		data = []entry{{Profile: "work", State: "disconnected"}}
 	case "status":
@@ -600,8 +607,12 @@ func TestSavedPasswordRecovery(t *testing.T) {
 			for len(view.menus) > 0 {
 				<-view.menus
 			}
+			var code protocol.Code
+			if terminal == "failed" {
+				code = backend.AuthenticationFailedCode
+			}
 			conn.events <- protocol.Event{Type: "state", Profile: "work", Attempt: 1, State: "stopping", Wanted: true}
-			conn.events <- protocol.Event{Type: "state", Profile: "work", Attempt: 1, State: terminal, Wanted: terminal != "disconnected"}
+			conn.events <- protocol.Event{Type: "state", Profile: "work", Attempt: 1, State: terminal, Wanted: terminal != "disconnected", Code: code}
 			awaitMenu(t, view, func(m model.Menu) bool {
 				return strings.Contains(m.Items[0].Title, "("+map[string]string{"failed": "Failed", "connected": "Connected", "disconnected": "Disconnected"}[terminal]+")")
 			})
@@ -634,6 +645,75 @@ func TestSavedPasswordRecovery(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestTrayCodeRejectionKeepsKeyring verifies a code failure does not bypass a saved password.
+func TestTrayCodeRejectionKeepsKeyring(t *testing.T) {
+	conn := newConnection()
+	view := &fakeView{actions: make(chan string, 8), menus: make(chan model.Menu, 64)}
+	store := &fakeStore{password: "cached-secret"}
+	dialog := fakeDialog{password: func(context.Context) (string, error) { return "fixture-code", nil }}
+	startController(t, Options{View: view, Store: store, Dialog: dialog, Dial: func(context.Context) (Connection, error) { return conn, nil }})
+	awaitCall(t, conn, "profile.get")
+	view.actions <- "profile:work"
+	awaitCall(t, conn, "up")
+	conn.events <- protocol.Event{Type: "challenge", Profile: "work", Attempt: 1, Kind: "password", ChallengeID: "password"}
+	if r := awaitCall(t, conn, "answer"); r.ChallengeID != "password" || r.Secret != "cached-secret" {
+		t.Fatal("initial password did not use the keyring")
+	}
+	conn.events <- protocol.Event{Type: "challenge", Profile: "work", Attempt: 1, Kind: "code", ChallengeID: "code"}
+	if r := awaitCall(t, conn, "answer"); r.ChallengeID != "code" || r.Secret != "fixture-code" {
+		t.Fatal("second factor did not use the dialog")
+	}
+	conn.events <- protocol.Event{Type: "state", Profile: "work", Attempt: 1, State: "failed", Detail: "second-factor code rejected", Wanted: true}
+	awaitMenu(t, view, func(m model.Menu) bool { return strings.Contains(m.Items[0].Title, "(Failed)") })
+	view.actions <- "profile:work"
+	awaitCall(t, conn, "up")
+	conn.events <- protocol.Event{Type: "challenge", Profile: "work", Attempt: 2, Kind: "password", ChallengeID: "retry-password"}
+	if r := awaitCall(t, conn, "answer"); r.ChallengeID != "retry-password" || r.Secret != "cached-secret" {
+		t.Fatal("code rejection bypassed the saved password")
+	}
+}
+
+// TestTrayInvalidReprompt checks that retries reuse the challenge ID and original deadline.
+// A third invalid response cancels only that challenge, with no fourth prompt.
+func TestTrayInvalidReprompt(t *testing.T) {
+	for _, rejected := range []int{1, 3} {
+		conn := newConnection()
+		conn.invalidAnswers = rejected
+		view := &fakeView{actions: make(chan string, 8), menus: make(chan model.Menu, 64)}
+		deadlines := make(chan time.Time, 4)
+		dialog := fakeDialog{password: func(ctx context.Context) (string, error) {
+			deadline, _ := ctx.Deadline()
+			deadlines <- deadline
+			return "fixture-code", nil
+		}}
+		startController(t, Options{View: view, Store: &fakeStore{}, Dialog: dialog, Dial: func(context.Context) (Connection, error) { return conn, nil }})
+		awaitCall(t, conn, "profile.get")
+		view.actions <- "profile:work"
+		awaitCall(t, conn, "up")
+		conn.events <- protocol.Event{Type: "challenge", Profile: "work", Attempt: 1, Kind: "code", ChallengeID: "code"}
+		var original time.Time
+		for i := range min(rejected+1, 3) {
+			if r := awaitCall(t, conn, "answer"); r.ChallengeID != "code" {
+				t.Fatal("retry changed the challenge ID")
+			}
+			deadline := <-deadlines
+			if i == 0 {
+				original = deadline
+			}
+			if deadline.IsZero() || !deadline.Equal(original) {
+				t.Fatal("retry changed the prompt deadline")
+			}
+		}
+		if rejected == 3 {
+			if r := awaitCall(t, conn, "cancel"); r.ChallengeID != "code" || len(deadlines) != 0 {
+				t.Fatal("retry limit did not cancel the original challenge")
+			}
+		}
+		conn.events <- protocol.Event{Type: "state", Profile: "work", Attempt: 1, State: "connected", Wanted: true}
+		awaitMenu(t, view, func(m model.Menu) bool { return m.Status == model.Connected })
 	}
 }
 

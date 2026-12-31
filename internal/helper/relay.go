@@ -15,13 +15,11 @@ import (
 	"github.com/avhn/fortix/internal/session"
 )
 
-// pinReply is the shared private relay response, deliberately separate from events.
-type pinReply = pinentry.Response
-
 // pendingPIN binds one credential waiter to a random public challenge identifier.
 // Its one-slot response channel is owned by the supervisor and consumed by the relay.
 type pendingPIN struct {
 	id      string
+	expires time.Time
 	request openfortivpn.Request
 	reply   chan pinReply
 }
@@ -33,7 +31,7 @@ func (s *Server) relay(conn *net.UnixConn) {
 	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		return
 	}
-	reject := func() { _ = protocol.Write(conn, pinReply{Cancel: true}) }
+	reject := func() { _ = protocol.Write(conn, pinentry.Response{Cancel: true}) }
 	peer, err := peerCredentials(conn)
 	if err != nil || peer.UID != uint32(os.Geteuid()) {
 		reject()
@@ -79,17 +77,21 @@ func (s *Server) relay(conn *net.UnixConn) {
 	pending := &pendingPIN{request: openfortivpn.Request{Kind: kind, KeyInfo: request.KeyInfo, Prompt: request.Prompt}, reply: make(chan pinReply, 1)}
 	reply := binding.actor.call(controlInput{op: "ask", attempt: binding.attempt, ask: pending})
 	if reply.code != "" {
+		pending.discardReply()
 		reject()
 		return
 	}
 	// The supervisor owns the human deadline and reports expiry as a timeout.
 	select {
 	case answer := <-pending.reply:
-		_ = protocol.Write(conn, answer)
-		answer.Secret = ""
+		_ = protocol.Write(conn, pinentry.Response{Secret: string(answer.Secret), Cancel: answer.Cancel})
+		clear(answer.Secret)
 	case <-s.ctx.Done():
+		binding.actor.call(controlInput{op: "withdraw", attempt: binding.attempt, ask: pending})
+		pending.discardReply()
 		reject()
-	case <-binding.actor.done:
+	case <-binding.actor.stopped:
+		pending.discardReply()
 		reject()
 	}
 }

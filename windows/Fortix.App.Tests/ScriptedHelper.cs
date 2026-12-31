@@ -237,13 +237,23 @@ internal sealed class MemoryCredentials : ICredentialStore
     /// <summary>Gets or sets whether writes fail.</summary>
     public bool FailWrites { get; set; }
 
+    /// <summary>Gets the number of password lookups.</summary>
+    public int Reads { get; private set; }
+
+    /// <summary>Gets the number of password writes attempted.</summary>
+    public int Writes { get; private set; }
+
     /// <inheritdoc/>
-    public string Read(Fortix.Core.Credentials.CredentialTarget target) =>
-        Entries.TryGetValue(target.Target, out var password) ? password : throw new CredentialStoreException(CredentialFailure.NotFound);
+    public string Read(Fortix.Core.Credentials.CredentialTarget target)
+    {
+        Reads++;
+        return Entries.TryGetValue(target.Target, out var password) ? password : throw new CredentialStoreException(CredentialFailure.NotFound);
+    }
 
     /// <inheritdoc/>
     public void Write(Fortix.Core.Credentials.CredentialTarget target, string password)
     {
+        Writes++;
         if (FailWrites)
         {
             throw new CredentialStoreException(CredentialFailure.Unavailable);

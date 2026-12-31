@@ -211,9 +211,9 @@ final class StatusController: NSObject, NSMenuDelegate, NSWindowDelegate {
       })
       entry.submenu = submenu
       menu.addItem(entry)
-      // A failure reason sits under its profile in gray, so a refusal explains itself.
-      if let state, ["failed", "backoff"].contains(state.state), !state.detail.isEmpty {
-        for line in Self.wrap(state.detail) {
+      // Details sit under their profile in gray, including when push approval is pending.
+      if let detail = state?.menuDetail {
+        for line in Self.wrap(detail) {
           let reason = disabled(line)
           reason.indentationLevel = 1
           menu.addItem(reason)

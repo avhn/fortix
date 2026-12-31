@@ -36,7 +36,7 @@ class Fortix < Formula
   def caveats
     <<~EOS
       Run sudo "#{opt_bin}/fortix-helper" install once to install the privileged helper.
-      openfortivpn is optional, only for second-factor gateways:
+      FortiToken push and codes work natively. openfortivpn is an optional legacy backend:
         brew install openfortivpn
     EOS
   end

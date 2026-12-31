@@ -8,7 +8,7 @@ public struct VPNProfile: Codable, Equatable, Sendable, Identifiable {
   public var id: String
   /// Name is the human-readable profile label.
   public var name: String
-  /// Backend preserves explicit choices; omission resolves according to the MFA mode.
+  /// Backend preserves explicit choices; omission resolves to native.
   public var backend: String?
   /// Gateway identifies the remote TLS endpoint.
   public var gateway: Gateway
@@ -108,8 +108,11 @@ public struct VPNProfile: Codable, Equatable, Sendable, Identifiable {
     case trustedCert = "trusted_cert"
   }
 
-  /// ResolvedBackend chooses native only for password-only profiles, without mutating stored choices.
-  public var resolvedBackend: String { backend ?? (mfa.mode == "none" ? "native" : "openfortivpn") }
+  /// ResolvedBackend defaults to native without mutating stored choices.
+  public var resolvedBackend: String {
+    guard let backend, !backend.isEmpty else { return "native" }
+    return backend
+  }
 
   /// Creates a secret-free profile; the helper remains authoritative for detailed field validation.
   public init(
@@ -151,12 +154,11 @@ public struct VPNProfile: Codable, Equatable, Sendable, Identifiable {
     id.range(of: "^[a-z0-9][a-z0-9-]{0,62}$", options: .regularExpression) != nil
   }
 
-  /// Validate rejects unsafe IDs and incompatible backend selections before mutation.
+  /// Validate rejects unsafe IDs and unrecognized backends before mutation.
   public func validate() throws {
     guard schemaVersion == 1, Self.validID(id), !name.isEmpty, !gateway.host.isEmpty,
       (1...65535).contains(gateway.resolvedPort), !username.isEmpty,
-      ["native", "openfortivpn"].contains(resolvedBackend),
-      resolvedBackend != "native" || mfa.mode == "none"
+      ["native", "openfortivpn"].contains(resolvedBackend)
     else { throw CoreError.invalidProfile }
   }
 

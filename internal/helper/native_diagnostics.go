@@ -34,17 +34,17 @@ func (a *supervisor) nativeDiagnostic(log *rotatingLog, attempt uint64, message 
 // include only the numeric status, never a response body or a supplied request path.
 // Existing backend categories retain authority over retry and cleanup decisions.
 func nativeOutcome(outcome backend.Outcome, err error) backend.Outcome {
+	// Never forward a worker-supplied detail verbatim. Reconstruct it from typed errors.
+	outcome.Detail = ""
 	if err == nil || errors.Is(err, context.Canceled) {
 		return outcome
 	}
-	var mfa *native.UnsupportedMFA
+	if auth, ok := native.AuthOutcome(err); ok {
+		return auth
+	}
 	var httpError *native.HTTPError
 	var conflict *network.ConflictError
 	switch {
-	case errors.As(err, &mfa):
-		outcome.Failure, outcome.Detail = backend.AuthFailure, "native backend does not support second factors; select openfortivpn"
-	case errors.Is(err, native.ErrAuthentication):
-		outcome.Failure, outcome.Detail = backend.AuthFailure, "authentication rejected"
 	case errors.As(err, &httpError):
 		if outcome.Failure == "" {
 			outcome.Failure = backend.ProcessFailure

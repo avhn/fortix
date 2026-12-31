@@ -83,7 +83,7 @@ public sealed class ProfileEditorTests
     }
 
     /// <summary>
-    /// Second-factor modes explain that Windows cannot use them and that native has none.
+    /// Only openfortivpn shows a Windows refusal in the editor, even with MFA selected.
     /// </summary>
     [Fact]
     public void WindowsLimitsAreShown()
@@ -91,12 +91,86 @@ public sealed class ProfileEditorTests
         var editor = new ProfileEditorViewModel(AppViewModelTests.Sample(), []);
         Assert.True(editor.CanForgetPassword);
         Assert.False(editor.IdEditable);
-        Assert.Null(editor.WindowsNote);
         editor.MfaMode = "push";
-        Assert.Equal(ProfileRules.WindowsMfaUnavailable, editor.WindowsNote);
+        Assert.Null(editor.WindowsNote);
+        Assert.True(editor.CanSave);
         editor.Backend = "native";
-        Assert.NotNull(editor.NativeMfaNote);
-        Assert.All(ProfileEditorViewModel.MfaModes.Skip(1), c => Assert.EndsWith("(not available on Windows)", c.Label, StringComparison.Ordinal));
+        Assert.Null(editor.WindowsNote);
+        Assert.True(editor.CanSave);
+        Assert.Equal("push", editor.Value().Mfa.Mode);
+        editor.Backend = "openfortivpn";
+        Assert.Equal(ProfileRules.WindowsOpenfortivpnUnavailable, editor.WindowsNote);
+    }
+
+    /// <summary>
+    /// The editor saves only a named profile's backend after confirmation, not its draft edits.
+    /// </summary>
+    [Fact]
+    public async Task SwitchToNativeRequiresConfirmation()
+    {
+        var helper = new ScriptedHelper();
+        var stored = AppViewModelTests.Sample();
+        stored.Backend = "openfortivpn";
+        stored.Mfa.Mode = "push";
+        stored.TrustedCert = new string('a', 64);
+        helper.Add(stored);
+        var other = AppViewModelTests.Sample("home");
+        other.Backend = "openfortivpn";
+        helper.Add(other);
+        var model = await AppViewModelTests.Connected(helper);
+        var row = model.Rows.Single(r => r.Id == stored.Id);
+        var editor = new ProfileEditorViewModel(row.Profile, model.Profiles) { Name = "Unsaved name" };
+        Assert.True(editor.OffersNativeSwitch);
+        Assert.True(row.CanSwitchToNative);
+        Assert.False(row.CanConnect);
+        Assert.Equal("openfortivpn", editor.Backend);
+        Assert.Empty(helper.Sent("profile.put"));
+
+        var expected = row.Profile.Clone();
+        expected.Backend = "native";
+        var confirms = 0;
+        Assert.True(await editor.SwitchToNativeAsync(model, name =>
+        {
+            confirms++;
+            Assert.Equal(stored.Name, name);
+            Assert.Empty(helper.Sent("profile.put"));
+            return true;
+        }));
+        Assert.Equal(1, confirms);
+        Assert.Single(helper.Sent("profile.put"));
+        Assert.Equal(ProfileCodec.Encode(expected), ProfileCodec.Encode(helper.Profiles[stored.Id]));
+        Assert.Equal("openfortivpn", helper.Profiles[other.Id].Backend);
+        Assert.Empty(helper.Sent("up"));
+        Assert.True(model.Rows.Single(r => r.Id == stored.Id).CanConnect);
+        Assert.False(editor.OffersNativeSwitch);
+        Assert.Null(editor.WindowsNote);
+        Assert.Equal("native", editor.Backend);
+        Assert.Equal("Unsaved name", editor.Name);
+    }
+
+    /// <summary>
+    /// Cancelling the confirmation leaves the stored profile and editor unchanged.
+    /// </summary>
+    [Fact]
+    public async Task SwitchCancelledKeepsBackend()
+    {
+        var helper = new ScriptedHelper();
+        var stored = AppViewModelTests.Sample();
+        stored.Backend = "openfortivpn";
+        helper.Add(stored);
+        var model = await AppViewModelTests.Connected(helper);
+        var editor = new ProfileEditorViewModel(Assert.Single(model.Rows).Profile, model.Profiles);
+        var confirms = 0;
+        Assert.False(await editor.SwitchToNativeAsync(model, _ =>
+        {
+            confirms++;
+            return false;
+        }));
+        Assert.Equal(1, confirms);
+        Assert.Empty(helper.Sent("profile.put"));
+        Assert.Equal("openfortivpn", helper.Profiles[stored.Id].Backend);
+        Assert.Equal("openfortivpn", editor.Backend);
+        Assert.True(editor.OffersNativeSwitch);
     }
 
     /// <summary>

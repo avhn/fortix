@@ -66,7 +66,7 @@
       "schema_version": 1,
       "id": "work",
       "name": "Work",
-      "backend": "openfortivpn",
+      "backend": "native",
       "gateway": {
         "host": "vpn.example.com",
         "port": 443
@@ -122,7 +122,7 @@
       "schema_version": 1,
       "id": "work",
       "name": "Work",
-      "backend": "openfortivpn",
+      "backend": "native",
       "gateway": {
         "host": "vpn.example.com",
         "port": 443
@@ -130,6 +130,56 @@
       "username": "alice",
       "mfa": {
         "mode": "push"
+      },
+      "routes": {
+        "mode": "gateway",
+        "preserve_lan": true
+      },
+      "dns": {
+        "mode": "none"
+      }
+    }
+  },
+  {
+    "name": "prompt",
+    "input": "{\"gateway\":{\"host\":\"vpn.example.com\"},\"id\":\"work\",\"mfa\":{\"mode\":\"prompt\"},\"name\":\"Work\",\"schema_version\":1,\"username\":\"alice\"}",
+    "profile": {
+      "schema_version": 1,
+      "id": "work",
+      "name": "Work",
+      "backend": "native",
+      "gateway": {
+        "host": "vpn.example.com",
+        "port": 443
+      },
+      "username": "alice",
+      "mfa": {
+        "mode": "prompt"
+      },
+      "routes": {
+        "mode": "gateway",
+        "preserve_lan": true
+      },
+      "dns": {
+        "mode": "none"
+      }
+    }
+  },
+  {
+    "name": "static",
+    "input": "{\"gateway\":{\"host\":\"vpn.example.com\"},\"id\":\"work\",\"mfa\":{\"mode\":\"static\"},\"name\":\"Work\",\"schema_version\":1,\"username\":\"alice\"}",
+    "profile": {
+      "schema_version": 1,
+      "id": "work",
+      "name": "Work",
+      "backend": "native",
+      "gateway": {
+        "host": "vpn.example.com",
+        "port": 443
+      },
+      "username": "alice",
+      "mfa": {
+        "mode": "static"
       },
       "routes": {
         "mode": "gateway",
@@ -740,12 +790,27 @@
   {
     "name": "native-with-mfa",
     "input": "{\"backend\":\"native\",\"gateway\":{\"host\":\"vpn.example.com\"},\"id\":\"work\",\"mfa\":{\"mode\":\"push\"},\"name\":\"Work\",\"schema_version\":1,\"username\":\"alice\"}",
-    "errors": [
-      {
-        "field": "backend",
-        "message": "native requires mfa.mode none; use openfortivpn for second factors"
+    "profile": {
+      "schema_version": 1,
+      "id": "work",
+      "name": "Work",
+      "backend": "native",
+      "gateway": {
+        "host": "vpn.example.com",
+        "port": 443
+      },
+      "username": "alice",
+      "mfa": {
+        "mode": "push"
+      },
+      "routes": {
+        "mode": "gateway",
+        "preserve_lan": true
+      },
+      "dns": {
+        "mode": "none"
       }
-    ]
+    }
   },
   {
     "name": "host-scheme",
@@ -1219,12 +1284,30 @@
   {
     "name": "exclude-mfa-default-backend",
     "input": "{\"gateway\":{\"host\":\"vpn.example.com\"},\"id\":\"work\",\"mfa\":{\"mode\":\"prompt\"},\"name\":\"Work\",\"routes\":{\"exclude\":[\"192.0.2.0/24\"],\"mode\":\"full\"},\"schema_version\":1,\"username\":\"alice\"}",
-    "errors": [
-      {
-        "field": "routes.exclude",
-        "message": "requires the native backend"
+    "profile": {
+      "schema_version": 1,
+      "id": "work",
+      "name": "Work",
+      "backend": "native",
+      "gateway": {
+        "host": "vpn.example.com",
+        "port": 443
+      },
+      "username": "alice",
+      "mfa": {
+        "mode": "prompt"
+      },
+      "routes": {
+        "mode": "full",
+        "exclude": [
+          "192.0.2.0/24"
+        ],
+        "preserve_lan": true
+      },
+      "dns": {
+        "mode": "none"
       }
-    ]
+    }
   },
   {
     "name": "prefix-problems",

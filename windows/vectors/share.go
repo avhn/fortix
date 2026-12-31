@@ -156,7 +156,8 @@ func shareVectors() (any, error) {
 		{"port-fraction", document(`{"gateway":{"port":443.5}}`)},
 		{"duplicate-id", document(`{"id":"a"}`, `{"id":"a"}`)},
 		{"invalid-supplied", document(`{"id":"Bad","name":"","gateway":{"port":0},"routes":{"include":["10.0.0.1/8","2001:db8::/32"]},"dns":{"domains":["bad"]}}`)},
-		{"invalid-mfa", document(`{"backend":"native","mfa":{"mode":"push"}}`)},
+		{"native-mfa", document(`{"backend":"native","mfa":{"mode":"push"}}`)},
+		{"invalid-mfa", document(`{"backend":"native","mfa":{"mode":"totp","period":0}}`)},
 		{"exclude-openfortivpn", document(`{"backend":"openfortivpn","routes":{"exclude":["192.0.2.0/24"]}}`)},
 		{"exclude-implied-backend", document(`{"mfa":{"mode":"push"},"routes":{"exclude":["192.0.2.0/24"]}}`)},
 	}
@@ -178,6 +179,8 @@ func shareVectors() (any, error) {
 	completes := []struct{ name, document, username, id string }{
 		{"defaults", document(`{"name":"Office","gateway":{"host":"vpn.example.com"}}`), "alice", "office"},
 		{"shared-id", document(`{"id":"work","name":"Work","gateway":{"host":"vpn.example.com"},"mfa":{"mode":"totp"}}`), "alice", ""},
+		{"legacy-mfa", document(`{"id":"work","name":"Work","gateway":{"host":"vpn.example.com"},"backend":"openfortivpn","mfa":{"mode":"totp"}}`), "alice", ""},
+		{"exclude-implied-backend", document(`{"name":"Office","gateway":{"host":"vpn.example.com"},"mfa":{"mode":"push"},"routes":{"exclude":["192.0.2.0/24"]}}`), "alice", "office"},
 		{"override-id", document(`{"id":"work","name":"Work","gateway":{"host":"vpn.example.com"}}`), "alice", "home"},
 		{"missing-username", document(`{"id":"work","name":"Work","gateway":{"host":"vpn.example.com"}}`), "", ""},
 		{"missing-fields", document(`{}`), "alice", ""},

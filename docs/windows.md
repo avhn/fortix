@@ -2,7 +2,7 @@
 
 Fortix supports Windows 10 22H2 and Windows 11 on x64. Windows arm64 is
 compile-checked only, not a supported release target. Windows uses the
-native password-only FortiGate SSL VPN backend.
+native FortiGate SSL VPN backend, including password and MFA sign-in.
 
 ## Download and verify
 
@@ -87,15 +87,15 @@ Windows console prompts collect passwords without echoing them.
 
 Windows does not support:
 
-- The openfortivpn backend. Its refusal is exactly
-  `openfortivpn is not available on Windows; use the native backend`.
-- MFA profiles. The helper refuses them with exactly
-  `MFA profiles are not available on Windows`. There is no automatic fallback to
-  another backend; use an appropriate supported client for second-factor gateways.
+- The openfortivpn backend. Use the native backend instead.
 - FortiClient configuration import. Import a shared Fortix profile or create one
   manually instead.
 - The separate Go `fortix-tray` executable, Unix pinentry, or Unix service modes.
   Use `FortixApp.exe` for the Windows desktop.
+
+Existing profiles explicitly set to `openfortivpn` are not migrated. In the
+profile editor, choose **Switch to native** and confirm the change. The native
+backend supports password, push, and typed-code flows.
 
 ## Routes, DNS, and recovery
 
@@ -206,8 +206,6 @@ as potentially sensitive and review them before sharing.
   another product's routes or DNS rules blindly.
 - **Recovery or uninstall refused:** keep the ownership records and diagnostics.
   Reboot if staged cleanup was deferred, then retry the supported command.
-- **MFA refused:** Windows supports only the native password-only backend, so
-  this is not a missing password or service permission.
 
 ## winget status
 
