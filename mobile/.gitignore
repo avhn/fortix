@@ -36,9 +36,11 @@ yarn-error.*
 # typescript
 *.tsbuildinfo
 
-# generated native folder
+# generated native folders
 /android
+/ios
 
 # native tunnel core, built by scripts/build-mobile-core.sh
 /modules/*/android/build/
 /modules/fortix-tunnel/android/libs/
+/modules/fortix-tunnel/ios/Core.xcframework/

@@ -1,4 +1,4 @@
-import { Modal, ScrollView, View } from 'react-native';
+import { Modal, Platform, ScrollView, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 
 import { Button, Card, styles, Text, useTheme } from './ui';
@@ -6,11 +6,11 @@ import { Button, Card, styles, Text, useTheme } from './ui';
 const facts: [string, string][] = [
   [
     'Your traffic',
-    "Fortix uses Android's VPN service to send this phone's traffic to the VPN gateway you entered. Your profile decides which traffic: some networks, or all of it.",
+    `Fortix uses ${Platform.OS === 'ios' ? 'iOS' : 'Android'}'s VPN service to send this device's traffic to the VPN gateway you entered. Your profile decides which traffic: some networks, or all of it.`,
   ],
   ['Your sign-in', 'Your username and password go only to that gateway.'],
   ['Nobody else', 'Rosary, LLC, the maker of Fortix, and others receive nothing from this app. It has no analytics, and we run no servers for it.'],
-  ['On this phone', 'A saved password is encrypted and stays on this phone. To not save it, leave it out of the profile and turn off Save password when you sign in.'],
+  ['On this device', 'A saved password is encrypted and stays on this device. To not save it, leave it out of the profile and turn off Save password when you sign in.'],
 ];
 
 /** Explains what the VPN does with the user's data, before the first connection. */

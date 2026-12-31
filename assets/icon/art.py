@@ -10,13 +10,14 @@ occupies 100..924 (the macOS icon grid). Output modes re-map that space:
   foreground  arch, tunnel, lane, glows and cast shadow on transparent (layer)
   square      background + foreground, edge to edge, unmasked
   icon        superellipse tile with drop shadow, art untransformed
+  logo        arch and tunnel alone on transparent, filling the canvas
 
 Layer and square modes scale art space by 1024/824 so the tile fills the
 canvas; the icon mode masks the same art with the superellipse, so a
 composite of the layers equals the full icon up to that scale and mask.
 
 Usage: art.py MODE THEME [small]
-  MODE   background | foreground | square | icon
+  MODE   background | foreground | square | icon | logo
   THEME  light | dark (both render the graphite artwork)
   small  use the simplified master for 32 and 16 px renders
 """
@@ -165,11 +166,9 @@ def background(t):
             '<rect x="96" y="96" width="832" height="832" fill="url(#tileHi)"/>')
 
 
-def foreground(t, g, small):
-    """Arch, tunnel, lane, glows, and the soft shadow the arch casts on the tile."""
-    ecx, esp, er, eb = scaled(g, g["end"])
-    cx, sp, R, r, b = g["cx"], g["spring"], g["R"], g["r"], g["bottom"]
-    opening = arch(cx, sp, r, b)
+def tile_light(t, g):
+    """Shadow and light that the arch throws on the tile it stands on."""
+    cx, R, r, b = g["cx"], g["R"], g["r"], g["bottom"]
     out = []
     # Cast shadow on the tile, then a tighter contact shadow under the feet.
     out.append(f'<path d="{portal(g, 10, 44)}" fill="{t["shadow"]}" opacity="{t["shadowOp"]}" filter="url(#b24)"/>')
@@ -178,6 +177,15 @@ def foreground(t, g, small):
     # Dark theme: the tunnel light spills onto the tile in front of the arch.
     if t["spill"]:
         out.append(f'<ellipse cx="{cx+6}" cy="{b+g["ext"]+8}" rx="{r*0.95:.0f}" ry="30" fill="url(#spillG)" opacity="{t["spill"]}"/>')
+    return "".join(out)
+
+
+def portal_art(t, g, small):
+    """Arch, tunnel, lane and the glows inside the arch."""
+    ecx, esp, er, eb = scaled(g, g["end"])
+    cx, sp, r, b = g["cx"], g["spring"], g["r"], g["bottom"]
+    opening = arch(cx, sp, r, b)
+    out = []
     # Extrusion: the portal swept down-right in 1 px steps for a smooth side.
     ext = g["ext"]
     out.append("".join(f'<path d="{portal(g, i*0.6, i)}" fill="url(#side)"/>' for i in range(ext, 0, -1)))
@@ -229,9 +237,29 @@ def foreground(t, g, small):
     return "".join(out)
 
 
-def svg(body, d=""):
-    """Wrap a body in a 1024 square SVG document."""
-    return ('<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">'
+def foreground(t, g, small):
+    """Arch and tunnel with the shadow and light they throw on the tile."""
+    return tile_light(t, g) + portal_art(t, g, small)
+
+
+def logo(t, g, small):
+    """Arch and tunnel without a tile; a thin outline keeps the white arch visible on white."""
+    ext = g["ext"]
+    outline = "".join(f'<path d="{portal(g, i*0.6, i)}"/>' for i in (0, ext))
+    return (f'<g fill="none" stroke="#8A94A6" stroke-width="10" stroke-linejoin="round">{outline}</g>'
+            + portal_art(t, g, small))
+
+
+def logo_box(g):
+    """View box that centres the arch, with its extrusion, in a square with a small margin."""
+    top, bottom = g["spring"] - g["R"], g["bottom"] + g["ext"]
+    size = bottom - top + 24
+    return f'{g["cx"] + g["ext"]*0.3 - size/2:.1f} {(top + bottom - size)/2:.1f} {size:.1f} {size:.1f}'
+
+
+def svg(body, d="", box="0 0 1024 1024"):
+    """Wrap a body in a square SVG document of 1024 px that shows `box`."""
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="{box}">'
             f'{d}{body}</svg>')
 
 
@@ -246,6 +274,8 @@ def main():
         print(svg(f'<g transform="{LAYER_T}">{foreground(t, g, small)}</g>', d))
     elif mode == "square":
         print(svg(f'<g transform="{LAYER_T}">{background(t)}{foreground(t, g, small)}</g>', d))
+    elif mode == "logo":
+        print(svg(logo(t, g, small), d, logo_box(g)))
     elif mode == "icon":
         sq = squircle(TILE_C, TILE_A, TILE_N)
         rc, ro = t["rim"]

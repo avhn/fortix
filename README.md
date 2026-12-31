@@ -1,4 +1,4 @@
-<h1 align="center"><img src="docs/assets/logo.png" width="128" height="128" alt="Fortix app icon: a white arch opening onto a lit tunnel"><br>fortix</h1>
+<h1 align="center"><img src="docs/assets/logo.png" width="96" height="96" alt="Fortix logo: a white arch opening onto a lit tunnel"><br>fortix</h1>
 
 <p align="center">
   Independent FortiGate SSL VPN client. Split tunneling, split DNS, multiple connections at once.
@@ -58,7 +58,8 @@ flowchart LR
   [Windows](docs/windows.md).
 - An Android app (experimental) that signs in again by itself after a drop or a
   change between Wi-Fi and cellular, unless the sign-in used a code or push approval.
-  It runs one connection at a time. See [mobile](docs/mobile.md).
+  It runs one connection at a time. An iOS app that you build yourself shares its code;
+  its VPN connection is untested. See [mobile](docs/mobile.md).
 
 **Status: beta.** fortix has been used daily against real FortiGate gateways on
 macOS and tested end to end on Debian in a container, with two tunnels up at
@@ -89,11 +90,11 @@ system's own credential store, under your user account:
 
 Saving is optional and happens only after a successful connection. If you do not
 save it, or the keyring is unavailable, fortix asks for the password each time.
-The Android app keeps it encrypted in its private storage instead, with a key in
-the Android Keystore. It saves the password when you save the profile or answer the
-prompt with **Save password** on, and forgets it when the gateway rejects it. Profiles
-and exported profile files carry no passwords, and **Forget password** in an app or
-`fortix password clear <id>` removes the saved entry.
+The mobile apps save it when you save the profile or answer the prompt with **Save
+password** on, and forget it when the gateway rejects it. Android keeps it encrypted
+in the app's private storage, with a key in the Android Keystore, and iOS in the
+device's keychain. Profiles and exported profile files carry no passwords, and
+**Forget password** in an app or `fortix password clear <id>` removes the saved entry.
 
 ## Installation
 
@@ -104,10 +105,11 @@ and exported profile files carry no passwords, and **Forget password** in an app
 | Debian/Ubuntu amd64 or arm64 | apt repository | `.deb` download, Homebrew formula |
 | Windows 10 22H2 or 11, x64 | Release ZIP | None yet |
 | Android 8.0 or later (experimental) | Release APK | None yet |
+| iPhone or iPad, iOS 16.4 or later (untested) | Build it on your Mac | None |
 
 Every desktop channel installs the same binaries. Review the source before
 granting root access: the helper runs as root (LocalSystem on Windows). The
-Android app needs no root and has no helper.
+mobile apps need no root and have no helper.
 
 ### Homebrew
 
@@ -237,6 +239,23 @@ Download `fortix_VERSION_android.apk` from the
 checksum, and open it on the phone; Android asks once to allow installs from that
 source. Add a profile, or import a file exported from a desktop app. See
 [mobile](docs/mobile.md) for always-on VPN, split DNS, and limits.
+
+### iPhone and iPad
+
+Releases contain no iOS file, because iOS installs an app only when it is signed for
+that device. If you have a Mac and a paid
+[Apple Developer Program](https://developer.apple.com/programs/) membership, a script
+in this repository builds the app and installs it on your own device:
+
+```sh
+export FORTIX_IOS_TEAM=ABCDE12345               # your team ID
+export FORTIX_IOS_BUNDLE_ID=org.example.fortix  # an identifier of your own
+scripts/install-ios-app.sh
+```
+
+A free Apple account does not work: Apple does not let it sign VPN apps. The VPN
+connection has not been tested on a device yet. See
+[mobile](docs/mobile.md#iphone-and-ipad) for what to install first and for limits.
 
 ### From source
 

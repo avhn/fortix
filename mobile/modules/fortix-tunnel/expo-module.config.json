@@ -1,5 +1,9 @@
 {
-  "platforms": ["android"],
+  "platforms": ["android", "apple"],
+  "apple": {
+    "modules": ["TunnelModule"],
+    "podspecPath": "ios/FortixTunnel.podspec"
+  },
   "android": {
     "modules": ["com.github.avhn.fortix.tunnel.TunnelModule"],
     "gradleAarProjects": [{ "name": "core", "aarFilePath": "android/libs/core.aar" }]

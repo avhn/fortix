@@ -295,6 +295,26 @@ backend runs inside the app's own sandbox.
 
 Release APKs are signed with one key; Android refuses an update signed by another.
 
+## iOS app
+
+The iOS app has no published build; you sign it with your own Apple developer team. The
+tunnel runs in a packet tunnel extension that only the system starts. The rules above for
+dropping a password, certificates and the connection log apply too, with these differences:
+
+- **Password:** a saved one is a keychain entry that only the app and its extension can
+  read, on this device only, after the first unlock since a restart. It is bound to the
+  gateway, port, realm and username.
+- **Certificates:** Apple's verifier decides, so it also accepts authorities that the user
+  or a device administrator installed and trusted.
+- **Routes:** the app asks iOS to prefer the VPN's routes over the local network's, as
+  Android always does. As on Android and the desktop, `preserve_lan` (on by default) still
+  keeps the network you are on out of the routes a gateway sends. A hostile Wi-Fi network
+  that uses part of such a range, at most a /16, can therefore receive traffic for that
+  part; a broader one is refused. **My list** has no such exception, and neither has
+  **All traffic** unless the gateway limits it to its own list.
+- **DNS:** the system sends listed domains, or all names when the VPN carries all traffic,
+  to the VPN's servers.
+
 ## Threat model and diagnostics
 
 In scope are unauthorized local socket callers, ambiguous or malicious protocol

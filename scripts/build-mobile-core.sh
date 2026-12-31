@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Bind the mobile core into the native library that the Expo module links.
-# Usage: build-mobile-core.sh android
-# Needs ANDROID_HOME and an NDK (ANDROID_NDK_HOME or the newest installed one). The
-# output is ignored by git and replaced on every run.
+# Usage: build-mobile-core.sh android|ios
+# Android needs ANDROID_HOME and an NDK (ANDROID_NDK_HOME or the newest installed one);
+# iOS needs Xcode. The output is ignored by git and replaced on every run.
 set -euo pipefail
 
 # die reports a missing prerequisite.
@@ -11,7 +11,7 @@ die() {
     exit 1
 }
 
-[[ $# -eq 1 ]] || die "usage: build-mobile-core.sh android"
+[[ $# -eq 1 ]] || die "usage: build-mobile-core.sh android|ios"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODULE="${REPO_ROOT}/mobile/modules/fortix-tunnel"
 TOOLS="$(mktemp -d "${TMPDIR:-/tmp}/fortix-gomobile.XXXXXX")"
@@ -36,6 +36,11 @@ case "${1}" in
             -javapkg com.github.avhn.fortix -trimpath \
             -ldflags '-s -w -extldflags=-Wl,-z,max-page-size=16384' \
             -o "${MODULE}/android/libs/core.aar" .
+        ;;
+    ios)
+        rm -rf "${MODULE}/ios/Core.xcframework"
+        gomobile bind -target="${FORTIX_IOS_TARGETS:-ios,iossimulator}" -iosversion 16.4 -trimpath -ldflags '-s -w' \
+            -o "${MODULE}/ios/Core.xcframework" .
         ;;
     *) die "unknown target: ${1}" ;;
 esac

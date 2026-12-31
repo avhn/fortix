@@ -7,7 +7,10 @@
     "orientation": "default",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
-    "platforms": ["android"],
+    "platforms": ["android", "ios"],
+    "ios": {
+      "supportsTablet": true
+    },
     "android": {
       "package": "com.github.avhn.fortix",
       "allowBackup": false,
@@ -25,7 +28,7 @@
       ]
     },
     "plugins": [
-      ["expo-build-properties", { "android": { "minSdkVersion": 26 } }],
+      ["expo-build-properties", { "android": { "minSdkVersion": 26 }, "ios": { "deploymentTarget": "16.4" } }],
       ["expo-font", {
         "android": {
           "fonts": [{
@@ -36,9 +39,17 @@
               { "path": "./node_modules/@expo-google-fonts/inter/700Bold/Inter_700Bold.ttf", "weight": 700 }
             ]
           }]
+        },
+        "ios": {
+          "fonts": [
+            "./node_modules/@expo-google-fonts/inter/400Regular/Inter_400Regular.ttf",
+            "./node_modules/@expo-google-fonts/inter/600SemiBold/Inter_600SemiBold.ttf",
+            "./node_modules/@expo-google-fonts/inter/700Bold/Inter_700Bold.ttf"
+          ]
         }
       }],
-      "./plugins/dialog-font"
+      "./plugins/dialog-font",
+      "@bacons/apple-targets"
     ]
   }
 }

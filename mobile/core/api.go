@@ -39,6 +39,7 @@ type Host interface {
 // Engine serializes connects for one host. Use NewEngine; the zero value is not usable.
 type Engine struct {
 	host     Host
+	flow     *flowHost // set only by NewPacketEngine
 	options  runOptions
 	starting sync.Mutex // serializes Start, which may wait for an earlier run
 	mu       sync.Mutex // guards the fields below and is never held while waiting

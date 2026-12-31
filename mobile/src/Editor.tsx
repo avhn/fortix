@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Alert, KeyboardAvoidingView, Modal, ScrollView, View } from 'react-native';
+import { Alert, KeyboardAvoidingView, Modal, Platform, ScrollView, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 
 import { Draft, explain, forgetPassword, Profile, remove, SavedProfile, saveProfile } from '../modules/fortix-tunnel';
@@ -105,8 +105,9 @@ export function Editor(props: { source: Draft | SavedProfile; saved?: SavedProfi
     <Modal animationType="slide" onRequestClose={props.onClose}>
       <SafeAreaProvider>
         <SafeAreaView style={[styles.grow, { backgroundColor: theme.background }]}>
-          <KeyboardAvoidingView behavior="padding" style={styles.grow}>
-            <ScrollView contentContainerStyle={styles.screen} keyboardShouldPersistTaps="handled">
+          {/* iOS scroll views make room for the keyboard and reveal the focused field themselves. */}
+          <KeyboardAvoidingView behavior="padding" enabled={Platform.OS !== 'ios'} style={styles.grow}>
+            <ScrollView automaticallyAdjustKeyboardInsets contentContainerStyle={styles.screen} keyboardShouldPersistTaps="handled">
               <Text accessibilityRole="header" style={[styles.title, { color: theme.text }]}>{saved ? 'Edit profile' : 'New profile'}</Text>
               <Card>
                 <Field label="Name" value={name} onChangeText={setName} placeholder="Work" autoCapitalize="words" error={errors.name} />

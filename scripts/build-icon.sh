@@ -90,9 +90,9 @@ for POINTS in 16 32 128 256 512; do
 done
 iconutil -c icns "${ICONSET}" -o "${WORK}/AppIcon.icns"
 
-# README logo: the masked icon alone on transparency, at 2x for its 128 px display. Both
-# appearances render the same graphite artwork, so one image serves light and dark.
-rsvg-convert -w 256 -h 256 "${WORK}/icon-light.svg" -o "${WORK}/logo-raw.png"
+# README logo: the arch without its tile, on transparency, for light and dark pages.
+"${ART[@]}" logo light >"${WORK}/logo.svg"
+rsvg-convert -w 512 -h 512 "${WORK}/logo.svg" -o "${WORK}/logo-raw.png"
 magick "${WORK}/logo-raw.png" -strip "${WORK}/logo.png"
 
 install -m 0644 "${WORK}/compiled/Assets.car" "${REPO_ROOT}/packaging/macos/Assets.car"
