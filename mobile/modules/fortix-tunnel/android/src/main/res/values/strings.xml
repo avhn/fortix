@@ -1,0 +1,18 @@
+<resources>
+  <string name="fortix_vpn">Fortix</string>
+  <string name="fortix_channel_status">VPN status</string>
+  <string name="fortix_channel_alerts">VPN needs attention</string>
+  <string name="fortix_disconnect">Disconnect</string>
+  <string name="fortix_connecting">Connecting</string>
+  <string name="fortix_signing_in">Signing in</string>
+  <string name="fortix_connected">Connected</string>
+  <string name="fortix_reconnecting">Reconnecting</string>
+  <string name="fortix_waiting">Waiting for a network</string>
+  <string name="fortix_disconnecting">Disconnecting</string>
+  <string name="fortix_failed">VPN disconnected</string>
+  <string name="fortix_password_needed">Open Fortix to enter your password</string>
+  <string name="fortix_code_needed">Open Fortix to enter your sign-in code</string>
+  <string name="fortix_no_profile">Open Fortix and connect a profile once first</string>
+  <string name="fortix_connect_again">Open Fortix and connect again to sign in</string>
+  <string name="fortix_no_consent">Open Fortix and connect to allow the VPN</string>
+</resources>
