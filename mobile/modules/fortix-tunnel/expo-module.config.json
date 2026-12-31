@@ -1,7 +1,7 @@
 {
   "platforms": ["android"],
   "android": {
-    "modules": ["com.rosary.fortix.tunnel.TunnelModule"],
+    "modules": ["com.github.avhn.fortix.tunnel.TunnelModule"],
     "gradleAarProjects": [{ "name": "core", "aarFilePath": "android/libs/core.aar" }]
   }
 }

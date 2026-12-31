@@ -1,4 +1,4 @@
-package com.rosary.fortix.tunnel
+package com.github.avhn.fortix.tunnel
 
 import android.content.Intent
 import android.net.DnsResolver
@@ -12,9 +12,9 @@ import android.os.ParcelFileDescriptor
 import android.system.OsConstants
 import android.util.Base64
 import android.util.Log
-import com.rosary.fortix.core.Core
-import com.rosary.fortix.core.Engine
-import com.rosary.fortix.core.Host
+import com.github.avhn.fortix.core.Core
+import com.github.avhn.fortix.core.Engine
+import com.github.avhn.fortix.core.Host
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -393,8 +393,8 @@ class TunnelService : VpnService(), Host {
   }
 
   internal companion object {
-    const val CONNECT = "com.rosary.fortix.CONNECT"
-    const val DISCONNECT = "com.rosary.fortix.DISCONNECT"
+    const val CONNECT = "com.github.avhn.fortix.CONNECT"
+    const val DISCONNECT = "com.github.avhn.fortix.DISCONNECT"
     const val PROFILE = "profile"
     private const val TAG = "fortix"
     private const val DNS_SECONDS = 8L
