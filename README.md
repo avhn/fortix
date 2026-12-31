@@ -1,4 +1,4 @@
-<h1 align="center"><img src="docs/assets/logo.png" width="128" height="128" alt="Fortix app icon: a white arch opening onto a lit tunnel"><br>fortix</h1>
+<h1 align="center"><img src="docs/assets/logo.png" width="96" height="96" alt="Fortix logo: a white arch opening onto a lit tunnel"><br>fortix</h1>
 
 <p align="center">
   Independent FortiGate SSL VPN client. Split tunneling, split DNS, multiple connections at once.
