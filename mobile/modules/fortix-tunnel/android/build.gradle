@@ -3,11 +3,11 @@ plugins {
   id 'expo-module-gradle-plugin'
 }
 
-group = 'com.rosary.fortix'
+group = 'com.github.avhn.fortix'
 version = '0.1.0'
 
 android {
-  namespace "com.rosary.fortix.tunnel"
+  namespace "com.github.avhn.fortix.tunnel"
   defaultConfig {
     minSdkVersion 26
     versionCode 1

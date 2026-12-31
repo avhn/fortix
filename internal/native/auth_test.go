@@ -3,6 +3,7 @@ package native
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -341,9 +342,10 @@ func TestWrongCodeReplacement(t *testing.T) {
 
 // TestContinuationEOFAndBufferedBytes requires a clean stream before selecting a peer.
 func TestContinuationEOFAndBufferedBytes(t *testing.T) {
-	for _, mode := range []string{"eof", "close", "buffered", "buffered-close"} {
+	for _, mode := range []string{"eof", "reset", "close", "buffered", "buffered-close"} {
 		t.Run(mode, func(t *testing.T) {
 			var writes atomic.Int32
+			read := make(chan struct{})
 			server, opts := fakeGateway(t, func(w http.ResponseWriter, r *http.Request) {
 				if writes.Add(1) > 1 {
 					_, _ = io.WriteString(w, "ret=0")
@@ -364,6 +366,11 @@ func TestContinuationEOFAndBufferedBytes(t *testing.T) {
 					extra = "unsolicited"
 				}
 				_, _ = fmt.Fprintf(c, "HTTP/1.1 200 OK\r\n%sContent-Length: %d\r\n\r\n%s%s", closeHeader, len(body), body, extra)
+				if mode == "reset" {
+					<-read
+					_ = c.(*tls.Conn).NetConn().(*net.TCPConn).SetLinger(0)
+					_ = c.(*tls.Conn).NetConn().Close()
+				}
 			})
 			dial := opts.DialContext
 			var dials atomic.Int32
@@ -374,6 +381,14 @@ func TestContinuationEOFAndBufferedBytes(t *testing.T) {
 				return dial(ctx, network, address)
 			}
 			a := startChallenge(t, opts)
+			close(read)
+			if mode == "eof" || mode == "reset" {
+				// A person answers long after the gateway closed. Windows may report either
+				// mode as a reset.
+				if _, err := a.wire.reader.Peek(1); err == nil {
+					t.Fatal("expected a closed connection")
+				}
+			}
 			err := a.code(t.Context(), []byte("1"))
 			if strings.Contains(mode, "buffered") {
 				if !errors.Is(err, ErrInvalidReply) || dials.Load() != 1 || writes.Load() != 1 {

@@ -1,4 +1,4 @@
-package com.rosary.fortix.tunnel
+package com.github.avhn.fortix.tunnel
 
 import android.Manifest
 import android.app.Activity
@@ -8,7 +8,7 @@ import android.net.VpnService
 import android.os.Build
 import android.provider.Settings
 import androidx.core.app.ActivityCompat
-import com.rosary.fortix.core.Core
+import com.github.avhn.fortix.core.Core
 import expo.modules.kotlin.activityresult.AppContextActivityResultContract
 import expo.modules.kotlin.activityresult.AppContextActivityResultLauncher
 import expo.modules.kotlin.exception.CodedException

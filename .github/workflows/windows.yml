@@ -72,16 +72,17 @@ jobs:
         with:
           global-json-file: windows/global.json
       - name: Test Windows core and optional app projects
+        working-directory: windows
         shell: pwsh
         run: |
-          dotnet test windows/Fortix.Core.Tests -m:1
+          dotnet test Fortix.Core.Tests -m:1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (Test-Path windows/Fortix.App.Tests/Fortix.App.Tests.csproj) {
-            dotnet test windows/Fortix.App.Tests -m:1
+          if (Test-Path Fortix.App.Tests/Fortix.App.Tests.csproj) {
+            dotnet test Fortix.App.Tests -m:1
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          if (Test-Path windows/Fortix.App/Fortix.App.csproj) {
-            dotnet publish windows/Fortix.App -c Release -r win-x64 -m:1
+          if (Test-Path Fortix.App/Fortix.App.csproj) {
+            dotnet publish Fortix.App -c Release -r win-x64 -m:1
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Render winget manifests with Git Bash

@@ -12,7 +12,7 @@
       "supportsTablet": true
     },
     "android": {
-      "package": "com.rosary.fortix",
+      "package": "com.github.avhn.fortix",
       "allowBackup": false,
       "adaptiveIcon": {
         "backgroundColor": "#1b1e28",
