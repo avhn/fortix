@@ -41,6 +41,9 @@ jobs:
       - name: Validate release configuration
         run: '"$(go env GOPATH)/bin/goreleaser" check'
       - name: Build CLI archives and Debian packages without publishing
+        env:
+          # Without it, a candidate tag on the same commit would name the packages.
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
         run: '"$(go env GOPATH)/bin/goreleaser" release --clean --parallelism 1 --skip=publish,announce'
       - name: Verify Debian metadata
         run: |
@@ -170,8 +173,87 @@ jobs:
           if-no-files-found: error
           path: dist/fortix_*_windows_amd64.zip
 
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: '1.5.0'
+      - name: Build the unsigned Android app
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: scripts/build-android-app.sh "$RELEASE_TAG" dist/android-unsigned
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-unsigned
+          if-no-files-found: error
+          retention-days: 1
+          path: dist/android-unsigned/
+
+  # Holds the release key, so it runs no dependency or build code.
+  android-sign:
+    needs: android
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: android-unsigned
+          path: dist/android-unsigned
+      - name: Sign the Android release assets
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set +x
+          : "${ANDROID_KEYSTORE_BASE64:?ANDROID_KEYSTORE_BASE64 secret is required}"
+          : "${ANDROID_KEYSTORE_PASSWORD:?ANDROID_KEYSTORE_PASSWORD secret is required}"
+          : "${ANDROID_KEY_ALIAS:?ANDROID_KEY_ALIAS secret is required}"
+          umask 077
+          export ANDROID_KEYSTORE_FILE="${RUNNER_TEMP}/fortix-android.keystore"
+          if ! printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$ANDROID_KEYSTORE_FILE"; then
+            printf '%s\n' 'ANDROID_KEYSTORE_BASE64 is not valid base64.' >&2
+            exit 1
+          fi
+          unset ANDROID_KEYSTORE_BASE64
+          scripts/sign-android-app.sh "$RELEASE_TAG" dist/android-unsigned dist/android
+      - name: Remove the Android keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/fortix-android.keystore"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-apk
+          if-no-files-found: error
+          path: dist/android/fortix_*_android.apk
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-bundle
+          if-no-files-found: error
+          path: dist/android/fortix_*_android.aab
+
   publish:
-    needs: [linux, macos, windows]
+    needs: [linux, macos, windows, android-sign]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -182,7 +264,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: '{cli-packages,macos-app}'
+          pattern: '{cli-packages,macos-app,android-apk}'
           path: release-artifacts
           merge-multiple: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -190,13 +272,20 @@ jobs:
           name: windows-package
           path: release-artifacts
       - name: Verify artifact set and generate combined checksums
-        run: scripts/release-checksums.sh release-artifacts
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          scripts/release-checksums.sh release-artifacts
+          scripts/verify-release-assets.sh "$RELEASE_TAG" release-artifacts
       - name: Publish all assets in one release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
-        run: gh release create "$RELEASE_TAG" --verify-tag --generate-notes --title "$RELEASE_TAG" release-artifacts/*
+        run: |
+          FLAGS=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then FLAGS+=(--prerelease); fi
+          gh release create "$RELEASE_TAG" --verify-tag --generate-notes --title "$RELEASE_TAG" "${FLAGS[@]}" release-artifacts/*
       - name: Verify the final published release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

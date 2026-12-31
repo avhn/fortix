@@ -7,9 +7,13 @@ flowchart LR
     Tag[Version tag] --> Go[Go checks and package builds]
     Tag --> Mac[Swift checks and arm64 app build]
     Tag --> Windows[Windows x64 build]
+    Tag --> Android[Unsigned Android build]
+    Android --> Signed[Android signing]
     Go --> Assets[Complete artifact set]
     Mac --> Assets
     Windows --> Assets
+    Signed -->|APK| Assets
+    Signed --> Bundle[Workflow artifact for manual Google Play upload]
     Assets --> Hash[One combined checksums.txt]
     Hash --> Publish[Single release publisher]
     Publish --> Verify[Verify published assets]
@@ -19,14 +23,15 @@ flowchart LR
 ```
 
 The [release workflow](../.github/workflows/release.yml) builds without publishing
-in its Go, macOS, and Windows jobs. A dependent publisher validates the combined
+in its Go, macOS, Windows, and Android jobs. A dependent publisher validates the combined
 artifact set, creates a sorted SHA-256 `checksums.txt`, and publishes all assets together.
 One platform job succeeding is not a complete release. The publisher downloads
 and verifies the published assets before either package-channel job starts. Each
 channel downloads and verifies them again before using the final manifest.
 
 Stable tags then update `avhn/homebrew-tap` and the signed apt repository at
-<https://avhn.github.io/fortix/apt>. Tags containing `-` skip both channel jobs.
+<https://avhn.github.io/fortix/apt>. Tags containing `-` are marked
+as prereleases and skip both channel jobs.
 These jobs never modify or delete the GitHub release, even if channel publishing
 fails. Channel updates are serialized independently to avoid concurrent pushes.
 
@@ -38,7 +43,8 @@ fails. Channel updates are serialized independently to avoid concurrent pushes.
 | `fortix_*_darwin_arm64.dmg` | macOS 13+ arm64 app with an Applications link |
 | `fortix_*_darwin_arm64.app.zip` | Same arm64 Fortix.app bundle in a zip |
 | `fortix_*_windows_amd64.zip` | Windows 10 22H2/11 x64: CLI, helper, self-contained desktop app, Wintun DLL, README, license and notices |
-| `checksums.txt` | All nine downloadable assets above |
+| `fortix_*_android.apk` | Signed Android 8.0+ app for arm64-v8a, armeabi-v7a, and x86_64 |
+| `checksums.txt` | All ten downloadable assets above |
 
 The app bundles the CLI, helper, and pinentry under `Contents/Resources/libexec`,
 plus `LICENSE` and `THIRD_PARTY_NOTICES.txt`. It does not bundle openfortivpn,
@@ -58,7 +64,7 @@ The `windows` job builds versioned CLI/helper executables with
 `CGO_ENABLED=0`, `-trimpath`, `-buildvcs=false`, and the same version ldflags as
 the Unix builds. It publishes the self-contained `win-x64` desktop app, verifies
 the pinned Wintun archive and DLL hashes, and creates a deterministic ZIP. The
-publisher waits for all three platform jobs; the Windows ZIP joins the same
+publisher waits for all four platform jobs; the Windows ZIP joins the same
 combined checksum manifest, without changing the Unix GoReleaser configuration.
 
 The optional signing hook runs `scripts/sign-windows.sh` only when
@@ -68,6 +74,48 @@ Certificate provisioning and signing implementation remain future work, so the
 Windows binaries remain unsigned. See [Windows](windows.md) for
 SmartScreen, checksum verification, installation, and uninstall instructions.
 winget manifests are generated separately; public catalog submission is pending.
+
+## Android signing
+
+The `android` job binds the Go core, generates the native Expo project, and builds
+the unsigned APK and Android App Bundle. It fails when the app's third-party notices
+are out of date; refresh them with `scripts/generate-mobile-notices.sh`. The
+`android-sign` job then signs both packages. It alone holds the key and runs no
+dependency code, so a compromised build dependency cannot read it. Only the APK is
+published on GitHub Releases and listed in `checksums.txt`. Branch and pull request CI
+vets and tests the Go core and typechecks the app without building either package.
+
+For Google Play, download the `android-bundle` artifact from the release workflow run
+and upload the `.aab` by hand. Play also asks for a VpnService declaration: the app is
+a VPN client, encrypts traffic to the gateway the user names, and shows its data
+disclosure before the first connection.
+
+The release tag sets the app version and build number. Minor and patch versions
+must be 0 to 99. For prereleases of the same base version, use increasing numeric
+suffixes such as `-rc.1` and `-rc.2`, up to 98. The final release sorts after them.
+
+Create the upload key locally as a maintainer, never in CI. Run `keytool` with an
+interactive password prompt and keep the resulting keystore in a private location:
+
+```sh
+umask 077
+keytool -genkeypair -keystore fortix-upload.p12 -storetype PKCS12 \
+  -alias fortix-upload -keyalg RSA -keysize 4096 -validity 10000
+```
+
+Configure these repository Actions secrets before pushing a release tag:
+
+| Secret | Value |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | Base64-encoded contents of `fortix-upload.p12` |
+| `ANDROID_KEYSTORE_PASSWORD` | Keystore password, also used for the private key |
+| `ANDROID_KEY_ALIAS` | Key alias, such as `fortix-upload` |
+
+The job decodes the keystore to a temporary runner file and removes it on
+completion, even on failure. Keep an offline backup of the upload key and its
+password. The same key signs the direct-download APK: if you lose it, users who
+installed that APK must uninstall and reinstall to switch to a new key. Play App
+Signing manages a separate app signing key and can reset a lost upload key.
 
 ## Package-channel publishing
 
