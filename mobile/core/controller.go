@@ -96,6 +96,8 @@ type settings struct {
 	MTU     int      `json:"mtu"`
 	Routes  []string `json:"routes"`
 	DNS     []string `json:"dns"`
+	// Domains is set only when the system resolves names itself; empty text means every name.
+	Domains []string `json:"domains,omitempty"`
 	Full    bool     `json:"full"`
 }
 
@@ -111,6 +113,8 @@ type runOptions struct {
 	human    time.Duration
 	stable   time.Duration
 	delays   []time.Duration
+	// systemDNS leaves split DNS to the OS instead of the in-tunnel forwarder.
+	systemDNS bool
 }
 
 // defaultRunOptions returns budgets for radio links. Writes may stall for 15 seconds
@@ -179,7 +183,7 @@ func newRun(host Host, p profile.Profile, n networkState, options runOptions) *r
 	return r
 }
 
-// roots reloads Android trust changes on every attempt, including reconnects.
+// roots reloads the host's trust changes on every attempt, including reconnects.
 func (r *run) roots() *x509.CertPool {
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(r.host.Roots()) {
@@ -574,7 +578,8 @@ func (r *run) settings(n backend.Negotiated, used networkState) (settings, netip
 	if isSplit && len(n.DNS) == 0 {
 		return settings{}, netip.Addr{}, errors.New("the gateway supplied no DNS server for split DNS")
 	}
-	if len(n.DNS) > 0 && (isSplit || s.Full) {
+	managed := len(n.DNS) > 0 && (isSplit || s.Full)
+	if managed && !r.options.systemDNS {
 		if endpoint = dnsEndpoint(append(slices.Clone(n.DNS), n.LocalIP), routes, used); !endpoint.IsValid() {
 			return settings{}, netip.Addr{}, errors.New("no free address for the DNS resolver")
 		}
@@ -586,14 +591,24 @@ func (r *run) settings(n backend.Negotiated, used networkState) (settings, netip
 			return settings{}, netip.Addr{}, err
 		}
 	}
-	if endpoint.IsValid() {
+	if managed {
 		for _, server := range n.DNS {
 			if !slices.ContainsFunc(routes, func(p netip.Prefix) bool { return p.Contains(server) }) {
 				routes = append(routes, netip.PrefixFrom(server, 32))
 			}
 		}
-		routes = append(routes, netip.PrefixFrom(endpoint, 32))
-		s.DNS = append(s.DNS, endpoint.String())
+		if r.options.systemDNS {
+			for _, server := range n.DNS {
+				s.DNS = append(s.DNS, server.String())
+			}
+			s.Domains = r.profile.DNS.Domains
+			if s.Full {
+				s.Domains = []string{""}
+			}
+		} else {
+			routes = append(routes, netip.PrefixFrom(endpoint, 32))
+			s.DNS = append(s.DNS, endpoint.String())
+		}
 	}
 	if len(routes) == 0 {
 		return settings{}, netip.Addr{}, errors.New("the gateway supplied no routes; use full or custom routing")

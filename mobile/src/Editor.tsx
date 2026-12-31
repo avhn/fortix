@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Alert, KeyboardAvoidingView, Modal, ScrollView, View } from 'react-native';
+import { Alert, KeyboardAvoidingView, Modal, Platform, ScrollView, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 
 import { Draft, explain, forgetPassword, Profile, remove, SavedProfile, saveProfile } from '../modules/fortix-tunnel';
@@ -105,8 +105,9 @@ export function Editor(props: { source: Draft | SavedProfile; saved?: SavedProfi
     <Modal animationType="slide" onRequestClose={props.onClose}>
       <SafeAreaProvider>
         <SafeAreaView style={[styles.grow, { backgroundColor: theme.background }]}>
-          <KeyboardAvoidingView behavior="padding" style={styles.grow}>
-            <ScrollView contentContainerStyle={styles.screen} keyboardShouldPersistTaps="handled">
+          {/* iOS scroll views make room for the keyboard and reveal the focused field themselves. */}
+          <KeyboardAvoidingView behavior="padding" enabled={Platform.OS !== 'ios'} style={styles.grow}>
+            <ScrollView automaticallyAdjustKeyboardInsets contentContainerStyle={styles.screen} keyboardShouldPersistTaps="handled">
               <Text accessibilityRole="header" style={[styles.title, { color: theme.text }]}>{saved ? 'Edit profile' : 'New profile'}</Text>
               <Card>
                 <Field label="Name" value={name} onChangeText={setName} placeholder="Work" autoCapitalize="words" error={errors.name} />
@@ -145,7 +146,10 @@ export function Editor(props: { source: Draft | SavedProfile; saved?: SavedProfi
                   options={[['gateway', 'Gateway list'], ['custom', 'My list'], ['full', 'All traffic']]}
                 />
                 {mode === 'full' ? (
-                  <Text style={{ color: theme.muted }}>All traffic and name lookups, unless the gateway limits the VPN to its own list. Printers and other devices on your local network are not reachable, unless you keep that network outside the VPN below.</Text>
+                  <Text style={{ color: theme.muted }}>
+                    All traffic and name lookups, unless the gateway limits the VPN to its own list.
+                    {Platform.OS === 'android' ? ' Printers and other devices on your local network are not reachable, unless you keep that network outside the VPN below.' : ''}
+                  </Text>
                 ) : null}
                 {mode === 'custom' ? (
                   <Field label="Networks" value={include} onChangeText={setInclude} placeholder="10.20.0.0/16" error={errors['routes.include']} />
@@ -155,7 +159,7 @@ export function Editor(props: { source: Draft | SavedProfile; saved?: SavedProfi
                     value={exclude}
                     onChangeText={setExclude}
                     error={errors['routes.exclude']}
-                    hint="Traffic to these networks does not use the VPN. Add your local network to reach its printers and other devices."
+                    hint={`Traffic to these networks does not use the VPN.${Platform.OS === 'android' ? ' Add your local network to reach its printers and other devices.' : ''}`}
                   />
                 )}
               </Card>

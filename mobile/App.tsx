@@ -2,7 +2,7 @@ import * as DocumentPicker from 'expo-document-picker';
 import { File } from 'expo-file-system';
 import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useState } from 'react';
-import { Alert, ScrollView, View } from 'react-native';
+import { Alert, Platform, ScrollView, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 
 import {
@@ -179,7 +179,7 @@ function Home() {
         ))}
         <Button title="Add profile" kind={profiles.length ? 'plain' : 'primary'} onPress={() => setQueue([{ source: {} }])} />
         <Button title="Import profile file" onPress={() => importFile().catch(report('Could not import'))} />
-        {profiles.length ? (
+        {Platform.OS === 'android' && profiles.length ? (
           <>
             <Button title="Always-on VPN settings" onPress={() => openVpnSettings().catch(report('Could not open settings'))} />
             <Text style={{ color: theme.muted }}>
@@ -191,7 +191,9 @@ function Home() {
         ) : null}
         <View style={styles.row}>
           <View style={styles.grow}><Button title="Connection log" onPress={() => showLog().catch(report('Could not read the log'))} /></View>
-          <View style={styles.grow}><Button title="Licenses" onPress={() => showLicenses().catch(report('Could not read the licenses'))} /></View>
+          {Platform.OS === 'android' ? (
+            <View style={styles.grow}><Button title="Licenses" onPress={() => showLicenses().catch(report('Could not read the licenses'))} /></View>
+          ) : null}
         </View>
       </ScrollView>
       {reading ? <Reader {...reading} onClose={() => setReading(undefined)} /> : null}

@@ -1,6 +1,26 @@
-import type { ConfigContext } from 'expo/config';
+import type { ConfigContext, ExpoConfig } from 'expo/config';
 
-export default ({ config }: ConfigContext) => {
+/**
+ * Signs the iOS app for one Apple developer team. Apple gives a bundle identifier to one
+ * team only, so another team also needs its own. The app and its tunnel share profiles
+ * through the app group and passwords through the keychain group.
+ */
+function ios(config: Partial<ExpoConfig>): ExpoConfig['ios'] {
+  const bundleIdentifier = process.env.FORTIX_IOS_BUNDLE_ID || 'com.rosary.fortix';
+  return {
+    ...config.ios,
+    bundleIdentifier,
+    appleTeamId: process.env.FORTIX_IOS_TEAM || '4B44PARZWB',
+    entitlements: {
+      'com.apple.security.application-groups': [`group.${bundleIdentifier}`],
+      'com.apple.developer.networking.networkextension': ['packet-tunnel-provider'],
+      'keychain-access-groups': [`$(AppIdentifierPrefix)${bundleIdentifier}`],
+    },
+  };
+}
+
+export default ({ config: base }: ConfigContext) => {
+  const config = { ...base, ios: ios(base) };
   const version = process.env.FORTIX_VERSION;
   if (version === undefined) return config;
 
@@ -27,5 +47,6 @@ export default ({ config }: ConfigContext) => {
     ...config,
     version,
     android: { ...config.android, versionCode: build },
+    ios: { ...config.ios, version: `${major}.${minor}.${patch}`, buildNumber: String(build) },
   };
 };
