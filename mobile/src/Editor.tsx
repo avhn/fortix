@@ -146,10 +146,7 @@ export function Editor(props: { source: Draft | SavedProfile; saved?: SavedProfi
                   options={[['gateway', 'Gateway list'], ['custom', 'My list'], ['full', 'All traffic']]}
                 />
                 {mode === 'full' ? (
-                  <Text style={{ color: theme.muted }}>
-                    All traffic and name lookups, unless the gateway limits the VPN to its own list.
-                    {Platform.OS === 'android' ? ' Printers and other devices on your local network are not reachable, unless you keep that network outside the VPN below.' : ''}
-                  </Text>
+                  <Text style={{ color: theme.muted }}>All traffic and name lookups, unless the gateway limits the VPN to its own list. Printers and other devices on your local network are not reachable, unless you keep that network outside the VPN below.</Text>
                 ) : null}
                 {mode === 'custom' ? (
                   <Field label="Networks" value={include} onChangeText={setInclude} placeholder="10.20.0.0/16" error={errors['routes.include']} />
@@ -159,7 +156,7 @@ export function Editor(props: { source: Draft | SavedProfile; saved?: SavedProfi
                     value={exclude}
                     onChangeText={setExclude}
                     error={errors['routes.exclude']}
-                    hint={`Traffic to these networks does not use the VPN.${Platform.OS === 'android' ? ' Add your local network to reach its printers and other devices.' : ''}`}
+                    hint="Traffic to these networks does not use the VPN. Add your local network to reach its printers and other devices."
                   />
                 )}
               </Card>

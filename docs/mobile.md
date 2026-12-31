@@ -33,8 +33,8 @@ desktop apps use; there is no openfortivpn on mobile.
   10 and later, keeps automatic Private DNS encryption. On iOS the system itself sends
   the listed domains to the VPN's servers.
 - **All traffic.** Every name resolves through the VPN's DNS servers, unlike on the
-  desktop, unless the gateway names none. On Android, devices on the local network are not
-  reachable, because the system gives the VPN priority over it; to reach them, enter that
+  desktop, unless the gateway names none. Devices on the local network are not
+  reachable, because the VPN has priority over it; to reach them, enter that
   network as kept outside the VPN. A gateway can limit this mode to its own list of
   networks, and then it behaves like a split tunnel.
 - **When the VPN ends** for good, after a rejected password or a lost session that used

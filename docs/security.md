@@ -306,6 +306,8 @@ dropping a password, certificates and the connection log apply too, with these d
   gateway, port, realm and username.
 - **Certificates:** Apple's verifier decides, so it also accepts authorities that the user
   or a device administrator installed and trusted.
+- **Routes:** the app asks iOS to prefer the VPN's routes over the local network's, which
+  Android always does, so a Wi-Fi network cannot claim an internal address range.
 - **DNS:** the system sends listed domains, or all names when the VPN carries all traffic,
   to the VPN's servers.
 

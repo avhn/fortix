@@ -37,6 +37,14 @@ struct TunnelChecks {
     let original = try account()
     let changed = try [account(host: "other.example.com"), account(port: 444), account(realm: "new"), account(user: "other")]
     precondition(changed.allSatisfy { $0 != original })
-    print("Tunnel settings, status and account checks passed.")
+
+    let saved = TunnelConfiguration.make(profile: "a", host: "vpn.example.com")
+    precondition(saved.enforceRoutes && !saved.excludeLocalNetworks)
+    precondition(TunnelConfiguration.matches(saved, profile: "a", host: "vpn.example.com"))
+    precondition(!TunnelConfiguration.matches(saved, profile: "b", host: "vpn.example.com"))
+    precondition(!TunnelConfiguration.matches(saved, profile: "a", host: "other.example.com"))
+    saved.enforceRoutes = false
+    precondition(!TunnelConfiguration.matches(saved, profile: "a", host: "vpn.example.com"))
+    print("Tunnel settings, configuration, status and account checks passed.")
   }
 }

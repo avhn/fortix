@@ -146,13 +146,9 @@ public final class TunnelModule: Module {
       }
     }
     guard !cancelConnect else { return false }
-    if !sameProfile || !current.isEnabled || current.protocolConfiguration?.serverAddress != account.host {
+    if !current.isEnabled || !TunnelConfiguration.matches(current.protocolConfiguration, profile: id, host: account.host) {
       let firstSave = current.protocolConfiguration == nil
-      let configuration = NETunnelProviderProtocol()
-      configuration.providerBundleIdentifier = TunnelStore.providerBundle
-      configuration.serverAddress = account.host
-      configuration.providerConfiguration = [TunnelStore.profileKey: id]
-      current.protocolConfiguration = configuration
+      current.protocolConfiguration = TunnelConfiguration.make(profile: id, host: account.host)
       current.localizedDescription = "Fortix"
       current.isEnabled = true
       do {
