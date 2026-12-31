@@ -267,6 +267,34 @@ Authentication rejection and certificate changes do not trigger automatic
 transport retry loops. Reconnecting the tray socket is distinct from restarting
 a VPN session and does not generate new authentication attempts by itself.
 
+## Android app
+
+The Android app has no helper and no root. The system's `VpnService` grants it the
+tunnel after one consent, only the system can bind that service, and the native
+backend runs inside the app's own sandbox.
+
+- **Password:** it is held in memory while the VPN runs, to sign in again after a drop.
+  When saved, it is encrypted with AES-256-GCM in the app's private
+  storage. The key is generated in the Android Keystore and cannot leave the phone,
+  app data is excluded from backups, and an entry is bound to its profile. It does
+  not ask for the screen lock, because reconnects also happen while the phone is
+  locked: someone who controls an unlocked or rooted phone can use the VPN.
+- **When it is dropped:** when you choose **Forget password**, when the gateway rejects it, when the gateway, port, realm
+  or username changes, when a different certificate is trusted after it has worked, and
+  when the profile is deleted.
+- **Certificates:** the phone's current system authorities are trusted, not ones a user
+  installed. Any other certificate stops the connection before a credential is sent, until you
+  confirm its fingerprint. Pins in imported files are
+  ignored.
+- **DNS:** while the VPN is on, listed domains are sent only to the VPN's servers and fail
+  while it is reconnecting. When it carries all traffic, so are all other names. This does
+  not hold when Android's Private DNS is set to a provider, which then receives every name
+  (the app warns), when a gateway names no DNS server in full routing, or after the VPN ends.
+- **Connection log:** holds states, networks and error messages, never credentials or
+  traffic, and leaves the phone only when you share it.
+
+Release APKs are signed with one key; Android refuses an update signed by another.
+
 ## Threat model and diagnostics
 
 In scope are unauthorized local socket callers, ambiguous or malicious protocol

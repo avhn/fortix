@@ -8,7 +8,7 @@
   <a href="https://github.com/avhn/fortix/releases"><img alt="Release" src="https://img.shields.io/github/v/release/avhn/fortix"></a>
   <a href="https://github.com/avhn/fortix/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/avhn/fortix/ci.yml?branch=main&label=ci"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/avhn/fortix"></a>
-  <a href="#installation"><img alt="Platforms: macOS, Linux, Windows" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-000000"></a>
+  <a href="#installation"><img alt="Platforms: macOS, Linux, Windows, Android" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows%20%7C%20Android-000000"></a>
 </p>
 
 The CLI, macOS menu-bar app, Linux tray, and Windows desktop app share a
@@ -37,7 +37,7 @@ flowchart LR
   every other lookup stays on your normal DNS.
 - **Multiple connections at once:** named profiles with individual toggles, and
   several tunnels up together when their addresses and routes do not conflict.
-- Passwords stay with your operating system, not with fortix: saving is
+- On a computer, passwords stay with your operating system, not with fortix: saving is
   optional and goes only to the macOS Keychain, the Linux desktop keyring, or
   Windows Credential Manager, never to fortix files or disk. Without a saved
   password, fortix asks through a hidden terminal or native desktop prompt. See
@@ -56,6 +56,9 @@ flowchart LR
   and Credential Manager passwords, plus the CLI and a helper service using
   Wintun, IP Helper routes, and NRPT split DNS. See
   [Windows](docs/windows.md).
+- An Android app (experimental) that signs in again by itself after a drop or a
+  change between Wi-Fi and cellular, unless the sign-in used a code or push approval.
+  It runs one connection at a time. See [mobile](docs/mobile.md).
 
 **Status: beta.** fortix has been used daily against real FortiGate gateways on
 macOS and tested end to end on Debian in a container, with two tunnels up at
@@ -74,8 +77,8 @@ same network can run together; the openfortivpn backend applies neither.
 
 ## Where your password is stored
 
-fortix never stores your VPN password itself: not in the app, not in profile
-files, and not on disk. When you choose to save it, it goes into your operating
+On a computer, fortix never stores your VPN password itself: not in the app,
+not in profile files, and not on disk. When you choose to save it, it goes into your operating
 system's own credential store, under your user account:
 
 | Platform | Stored in |
@@ -84,10 +87,13 @@ system's own credential store, under your user account:
 | Debian/Ubuntu | Desktop keyring through the Secret Service (GNOME Keyring or KWallet) |
 | Windows | Credential Manager (**Windows Credentials**) |
 
-Saving is optional and happens only after a successful connection. If you do
-not save it, or the keyring is unavailable, fortix asks for the password each
-time. Profiles and exported profile files carry no passwords, and **Forget
-password** in the app or `fortix password clear <id>` removes the saved entry.
+Saving is optional and happens only after a successful connection. If you do not
+save it, or the keyring is unavailable, fortix asks for the password each time.
+The Android app keeps it encrypted in its private storage instead, with a key in
+the Android Keystore. It saves the password when you save the profile or answer the
+prompt with **Save password** on, and forgets it when the gateway rejects it. Profiles
+and exported profile files carry no passwords, and **Forget password** in an app or
+`fortix password clear <id>` removes the saved entry.
 
 ## Installation
 
@@ -97,9 +103,11 @@ password** in the app or `fortix password clear <id>` removes the saved entry.
 | macOS on Intel | Homebrew formula (CLI) | CLI archive |
 | Debian/Ubuntu amd64 or arm64 | apt repository | `.deb` download, Homebrew formula |
 | Windows 10 22H2 or 11, x64 | Release ZIP | None yet |
+| Android 8.0 or later (experimental) | Release APK | None yet |
 
-Every channel installs the same binaries. Review the source before granting
-root access: the helper runs as root (LocalSystem on Windows).
+Every desktop channel installs the same binaries. Review the source before
+granting root access: the helper runs as root (LocalSystem on Windows). The
+Android app needs no root and has no helper.
 
 ### Homebrew
 
@@ -221,6 +229,14 @@ first launch; choose **More info > Run anyway** after verifying the checksum.
 Windows supports native MFA; openfortivpn and FortiClient import are unavailable.
 Uninstall with `fortix-helper.exe uninstall` (add `--purge` to remove profiles).
 [Windows](docs/windows.md) covers verification, security, DNS, and recovery.
+
+### Android
+
+Download `fortix_VERSION_android.apk` from the
+[latest release](https://github.com/avhn/fortix/releases/latest), verify its
+checksum, and open it on the phone; Android asks once to allow installs from that
+source. Add a profile, or import a file exported from a desktop app. See
+[mobile](docs/mobile.md) for always-on VPN, split DNS, and limits.
 
 ### From source
 
