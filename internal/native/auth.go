@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/avhn/fortix/internal/profile"
@@ -599,12 +600,15 @@ func (a *authAttempt) prepare(ctx context.Context) error {
 			return ctx.Err()
 		}
 		var timeout net.Error
+		// The system reports a dead connection as a reset, and Windows does so even after an
+		// orderly close. Nothing was written since the last reply, so nothing can replay.
+		var reset syscall.Errno
 		switch {
 		case err == nil:
 			return ErrInvalidReply
 		case errors.As(err, &timeout) && timeout.Timeout():
 			return nil
-		case !errors.Is(err, io.EOF):
+		case !errors.Is(err, io.EOF) && !errors.As(err, &reset):
 			return err
 		}
 	}
