@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/avhn/fortix/internal/backend"
@@ -21,11 +22,14 @@ import (
 // Client defaults to the profile's TLS policy, CreateTUN to kernel allocation, and
 // StopTimeout to two seconds per termination/logout operation. PPP supplies finite
 // protocol budgets; it never carries credentials or privileged network commands.
+// WriteTimeout defaults to three seconds and ends the tunnel when one transport write
+// stalls longer; clients on unreliable radio links raise it together with PPP.WriteTimeout.
 type BackendOptions struct {
-	Client      func(profile.Profile) (*Client, error)
-	CreateTUN   func(context.Context, int) (tun.Device, error)
-	PPP         ppp.Config
-	StopTimeout time.Duration
+	Client       func(profile.Profile) (*Client, error)
+	CreateTUN    func(context.Context, int) (tun.Device, error)
+	PPP          ppp.Config
+	StopTimeout  time.Duration
+	WriteTimeout time.Duration
 }
 
 // Backend assembles gateway login, PPP and a native device without changing routes.
@@ -47,6 +51,9 @@ func NewBackend(options BackendOptions) *Backend {
 	if options.StopTimeout == 0 {
 		options.StopTimeout = 2 * time.Second
 	}
+	if options.WriteTimeout == 0 {
+		options.WriteTimeout = 3 * time.Second
+	}
 	return &Backend{options: options}
 }
 
@@ -62,7 +69,7 @@ func (b *Backend) Start(ctx context.Context, attempt backend.Attempt) (backend.T
 	if err := p.Validate(); err != nil {
 		return nil, err
 	}
-	if p.Backend != "native" || attempt.Profile != p.ID || attempt.Generation == 0 || attempt.Hooks.RegisterLink == nil || b.options.StopTimeout <= 0 {
+	if p.Backend != "native" || attempt.Profile != p.ID || attempt.Generation == 0 || attempt.Hooks.RegisterLink == nil || b.options.StopTimeout <= 0 || b.options.WriteTimeout <= 0 {
 		return nil, errors.New("invalid native attempt")
 	}
 	return b.newTunnel(ctx, attempt, p)
@@ -99,12 +106,16 @@ type Tunnel struct {
 	activate                  chan struct{}
 	done                      chan struct{}
 	mu                        sync.Mutex
+	loginSent                 atomic.Bool
 	ready, activated, closing bool
 	device                    tun.Device
 	deviceCancel              context.CancelFunc
 	gateway                   netip.Addr
 	err                       error
 }
+
+// LoginSent reports whether the password POST may have reached the gateway.
+func (t *Tunnel) LoginSent() bool { return t.loginSent.Load() }
 
 // Events returns ordered, bounded observations without passwords or session cookies.
 func (t *Tunnel) Events() <-chan backend.Event { return t.events }
@@ -165,7 +176,7 @@ func (t *Tunnel) authenticate() (*Connection, error) {
 	if err != nil {
 		return nil, err
 	}
-	a, err := t.client.beginAuth(ctx, Credentials{Username: t.profile.Username, Realm: t.profile.Realm, Password: password})
+	a, err := t.client.beginAuth(ctx, Credentials{Username: t.profile.Username, Realm: t.profile.Realm, Password: password}, &t.loginSent)
 	if err != nil {
 		return nil, err
 	}
@@ -346,7 +357,7 @@ func (t *Tunnel) run() {
 	}
 	// Setup cancellation interrupts PPP; once open it must terminate gracefully.
 	interrupt := context.AfterFunc(t.ctx, transportCancel)
-	transport = newFrameTransport(transportCtx, conn)
+	transport = newFrameTransport(transportCtx, conn, t.options.WriteTimeout)
 	info, err := ppp.Negotiate(transportCtx, transport, config)
 	interrupt()
 	if err != nil {
@@ -408,7 +419,7 @@ func (t *Tunnel) run() {
 		return
 	case <-t.activate:
 	}
-	pump, err = startPump(t.ctx, device, link, mtu)
+	pump, err = startPump(t.ctx, device, link, mtu, t.options.WriteTimeout)
 	if err != nil {
 		t.err = err
 		return

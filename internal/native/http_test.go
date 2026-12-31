@@ -691,7 +691,7 @@ func TestCookieOwnedBeforeAllocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	cred := loginCredentials()
-	_, err = client.beginAuth(ctx, cred)
+	_, err = client.beginAuth(ctx, cred, nil)
 	if !errors.Is(err, context.Canceled) || loggedOut.Load() != 1 || !bytes.Equal(cred.Password, make([]byte, len(cred.Password))) {
 		t.Fatalf("lost ownership on cancellation: err=%v logouts=%d", err, loggedOut.Load())
 	}
@@ -884,7 +884,7 @@ func TestCookieOnlyEmptyBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := c.beginAuth(t.Context(), loginCredentials())
+	a, err := c.beginAuth(t.Context(), loginCredentials(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

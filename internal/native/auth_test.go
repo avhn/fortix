@@ -37,6 +37,12 @@ func TestAuthDecisionMatrix(t *testing.T) {
 		body, cookie string
 		want         error
 	}{
+		{passwordStage, 405, "", "", ErrAuthentication},
+		{passwordStage, 405, "", "SVPNCOOKIE=; Max-Age=0", ErrAuthentication},
+		{passwordStage, 405, "", "SVPNCOOKIE=x", ErrSignInRefused},
+		{passwordStage, 405, code, "", ErrSignInRefused},
+		{codeStage, 405, "", "", ErrSignInRefused},
+		{pushStage, 405, "", "", ErrSignInRefused},
 		{passwordStage, 200, code, "", nil},
 		{passwordStage, 200, push, "", nil},
 		{passwordStage, 200, code, "SVPNCOOKIE=; Max-Age=0", nil},
@@ -245,7 +251,7 @@ func startChallenge(t *testing.T, opts Options) *authAttempt {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := c.beginAuth(t.Context(), loginCredentials())
+	a, err := c.beginAuth(t.Context(), loginCredentials(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

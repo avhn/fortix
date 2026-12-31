@@ -129,7 +129,7 @@ func (c *Client) Login(ctx context.Context, credentials Credentials) (*Connectio
 		return nil, errors.New("invalid native login credentials")
 	}
 	credentials.Password = bytes.Clone(credentials.Password)
-	attempt, err := c.beginAuth(ctx, credentials)
+	attempt, err := c.beginAuth(ctx, credentials, nil)
 	if err != nil {
 		return nil, err
 	}

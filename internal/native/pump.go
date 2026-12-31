@@ -22,6 +22,7 @@ type frameTransport struct {
 	cancel        context.CancelFunc
 	control, data chan frameWrite
 	done          chan struct{}
+	writeTimeout  time.Duration
 }
 
 // frameWrite owns one bounded PPP payload and a one-slot write acknowledgement.
@@ -32,9 +33,10 @@ type frameWrite struct {
 }
 
 // newFrameTransport starts the sole writer; its caller must join it through close.
-func newFrameTransport(ctx context.Context, conn net.Conn) *frameTransport {
+// writeTimeout caps each frame write and must be positive.
+func newFrameTransport(ctx context.Context, conn net.Conn, writeTimeout time.Duration) *frameTransport {
 	ctx, cancel := context.WithCancel(ctx)
-	f := &frameTransport{conn: conn, ctx: ctx, cancel: cancel, control: make(chan frameWrite, 8), data: make(chan frameWrite, 32), done: make(chan struct{})}
+	f := &frameTransport{conn: conn, ctx: ctx, cancel: cancel, control: make(chan frameWrite, 8), data: make(chan frameWrite, 32), done: make(chan struct{}), writeTimeout: writeTimeout}
 	go f.writeFrames()
 	return f
 }
@@ -85,7 +87,7 @@ func (f *frameTransport) WritePacket(ctx context.Context, packet []byte) error {
 	}
 }
 
-// writeFrames gives queued control priority and caps every write to three seconds.
+// writeFrames gives queued control priority and caps every write to the configured timeout.
 // Any incomplete frame poisons the stream and stops admission instead of retrying.
 func (f *frameTransport) writeFrames() {
 	defer close(f.done)
@@ -122,7 +124,7 @@ func (f *frameTransport) writeFrames() {
 			request.result <- err
 			continue
 		}
-		ctx, cancel := context.WithTimeout(request.ctx, 3*time.Second)
+		ctx, cancel := context.WithTimeout(request.ctx, f.writeTimeout)
 		stop := context.AfterFunc(f.ctx, cancel)
 		finish, err := frameDeadline(ctx, f.conn.SetWriteDeadline)
 		if err == nil {
@@ -179,8 +181,9 @@ type packetPump struct {
 
 // startPump begins IPv4 forwarding only after the helper activates the link. Invalid
 // or IPv6 packets are dropped; bounded writes cannot starve PPP control indefinitely.
-// Device ownership stays with the tunnel, and cancellation never closes the device.
-func startPump(ctx context.Context, device tun.Device, link *ppp.Link, mtu int) (*packetPump, error) {
+// writeTimeout bounds each packet in both directions. Device ownership stays with the
+// tunnel, and cancellation never closes the device.
+func startPump(ctx context.Context, device tun.Device, link *ppp.Link, mtu int, writeTimeout time.Duration) (*packetPump, error) {
 	ioDevice, ok := device.(contextualDevice)
 	if !ok {
 		return nil, errors.New("native device lacks cancellable packet I/O")
@@ -203,7 +206,7 @@ func startPump(ctx context.Context, device tun.Device, link *ppp.Link, mtu int) 
 			if !validIPv4Packet(buffer[:n], mtu) {
 				continue
 			}
-			writeCtx, finish := context.WithTimeout(ctx, 3*time.Second)
+			writeCtx, finish := context.WithTimeout(ctx, writeTimeout)
 			err = link.WriteIPv4(writeCtx, buffer[:n])
 			finish()
 			if err != nil {
@@ -223,7 +226,7 @@ func startPump(ctx context.Context, device tun.Device, link *ppp.Link, mtu int) 
 			if !validIPv4Packet(packet, mtu) {
 				continue
 			}
-			writeCtx, finish := context.WithTimeout(ctx, 3*time.Second)
+			writeCtx, finish := context.WithTimeout(ctx, writeTimeout)
 			n, err := ioDevice.WriteContext(writeCtx, packet)
 			finish()
 			if err == nil && n != len(packet) {

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/avhn/fortix/internal/profile"
@@ -27,7 +28,7 @@ type authAttempt struct {
 }
 
 // beginAuth consumes the password and acquires a session without allocating a tunnel.
-func (c *Client) beginAuth(ctx context.Context, credentials Credentials) (*authAttempt, error) {
+func (c *Client) beginAuth(ctx context.Context, credentials Credentials, sent *atomic.Bool) (*authAttempt, error) {
 	if !profile.ValidUsername(credentials.Username) || len(credentials.Password) == 0 || len(credentials.Password) > 4096 || len(credentials.Realm) > 256 {
 		clear(credentials.Password)
 		return nil, errors.New("invalid native login credentials")
@@ -49,6 +50,9 @@ func (c *Client) beginAuth(ctx context.Context, credentials Credentials) (*authA
 			a.close()
 		}
 	}()
+	if sent != nil {
+		sent.Store(true)
+	}
 	response, body, err := a.postLogin(ctx, form, c.timeout)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -520,6 +524,10 @@ func (a *authAttempt) decide(stage loginStage, r loginReply) error {
 		return &UnsupportedMFA{}
 	}
 	if r.status != 200 {
+		// Older gateways can reject a password with a bare 405.
+		if stage == passwordStage && r.status == http.StatusMethodNotAllowed && r.cookies == 0 && len(f) == 0 {
+			return ErrAuthentication
+		}
 		return ErrSignInRefused
 	}
 	if r.cookies == 1 {

@@ -20,7 +20,7 @@ func TestFrameWriterControlPriority(t *testing.T) {
 	defer func() { _ = conn.Close(); _ = peer.Close() }()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	f := &frameTransport{conn: conn, ctx: ctx, cancel: cancel, control: make(chan frameWrite, 8), data: make(chan frameWrite, 32), done: make(chan struct{})}
+	f := &frameTransport{writeTimeout: 3 * time.Second, conn: conn, ctx: ctx, cancel: cancel, control: make(chan frameWrite, 8), data: make(chan frameWrite, 32), done: make(chan struct{})}
 	packets := [][]byte{{0xc0, 0x21, 1}, {0x80, 0x21, 2}, {0, 0x21, 3}}
 	for i, packet := range packets {
 		request := frameWrite{ctx: ctx, packet: packet, result: make(chan error, 1)}
@@ -46,7 +46,7 @@ func TestFrameWriterControlPriority(t *testing.T) {
 func TestFrameWriterCancellation(t *testing.T) {
 	conn, peer := net.Pipe()
 	defer func() { _ = conn.Close(); _ = peer.Close() }()
-	f := newFrameTransport(context.Background(), conn)
+	f := newFrameTransport(context.Background(), conn, 3*time.Second)
 	defer f.close()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
@@ -123,5 +123,32 @@ func testBackendCredentialCancellation(t *testing.T, mode string) {
 	}
 	if err := tunnel.(*Tunnel).Release(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestFrameWriterTimeout checks that a stalled peer ends the stream at the configured
+// budget, and that a longer budget survives a delayed read.
+func TestFrameWriterTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		budget time.Duration
+		fails  bool
+	}{{"short", 30 * time.Millisecond, true}, {"long", 5 * time.Second, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, peer := net.Pipe()
+			defer func() { _, _ = conn.Close(), peer.Close() }()
+			f := newFrameTransport(t.Context(), conn, tc.budget)
+			defer f.close()
+			if !tc.fails {
+				go func() {
+					time.Sleep(150 * time.Millisecond)
+					_, _ = ReadFrame(peer)
+				}()
+			}
+			err := f.WritePacket(t.Context(), []byte{0xc0, 0x21, 9})
+			if (err != nil) != tc.fails {
+				t.Fatalf("stalled write: %v", err)
+			}
+		})
 	}
 }
