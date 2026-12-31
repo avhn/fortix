@@ -374,6 +374,12 @@ func TestContinuationEOFAndBufferedBytes(t *testing.T) {
 				return dial(ctx, network, address)
 			}
 			a := startChallenge(t, opts)
+			if mode == "eof" {
+				// A person answers long after the gateway closed, unlike this test.
+				if _, err := a.wire.reader.Peek(1); !errors.Is(err, io.EOF) {
+					t.Fatal("expected a closed connection", err)
+				}
+			}
 			err := a.code(t.Context(), []byte("1"))
 			if strings.Contains(mode, "buffered") {
 				if !errors.Is(err, ErrInvalidReply) || dials.Load() != 1 || writes.Load() != 1 {
